@@ -150,7 +150,7 @@ func (t txWebhookQueries) InSavepoint(ctx context.Context, fn func(q webhookQuer
 	if err != nil {
 		return fmt.Errorf("savepoint: %w", err)
 	}
-	if err := fn(txWebhookQueries{Queries: t.Queries.WithTx(sp), tx: sp}); err != nil {
+	if err := fn(txWebhookQueries{Queries: t.WithTx(sp), tx: sp}); err != nil {
 		if rbErr := sp.Rollback(ctx); rbErr != nil {
 			return errors.Join(err, fmt.Errorf("rollback savepoint: %w", rbErr))
 		}

@@ -62,12 +62,12 @@ func (s stubWebhookStore) Begin(context.Context) (webhookTx, error) {
 	if s.db.beginErr != nil {
 		return nil, s.db.beginErr
 	}
-	return stubWebhookTx{db: s.db}, nil
+	return stubWebhookTx(s), nil
 }
 
 type stubWebhookTx struct{ db *webhookDB }
 
-func (t stubWebhookTx) Queries() webhookQueries { return stubWebhookQueries{db: t.db} }
+func (t stubWebhookTx) Queries() webhookQueries { return stubWebhookQueries(t) }
 
 func (t stubWebhookTx) Commit(context.Context) error { return t.db.commitErr }
 

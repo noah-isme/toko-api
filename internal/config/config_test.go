@@ -148,4 +148,3 @@ func TestDatabasePoolDefaultsAndWorkerOverrides(t *testing.T) {
 		t.Fatalf("WorkerDBMaxIdleConns = %d, want 2", cfg.WorkerDBMaxIdleConns)
 	}
 }
-
