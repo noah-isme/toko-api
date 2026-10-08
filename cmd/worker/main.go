@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -14,9 +15,12 @@ import (
 	redis "github.com/redis/go-redis/v9"
 	"github.com/rs/zerolog"
 
+	"github.com/noah-isme/backend-toko/internal/checkout"
 	"github.com/noah-isme/backend-toko/internal/config"
 	dbgen "github.com/noah-isme/backend-toko/internal/db/gen"
+	"github.com/noah-isme/backend-toko/internal/events"
 	"github.com/noah-isme/backend-toko/internal/lock"
+	"github.com/noah-isme/backend-toko/internal/notifications"
 	"github.com/noah-isme/backend-toko/internal/notify"
 	"github.com/noah-isme/backend-toko/internal/obs"
 	"github.com/noah-isme/backend-toko/internal/queue"
@@ -90,6 +94,60 @@ func main() {
 		Handler: func(jobCtx context.Context, task queue.Task) error {
 			return deliveryWorker.Handle(jobCtx, task.Payload)
 		},
+	}
+
+	// The worker emits order.canceled for swept orders, so it fans events out
+	// exactly like the API: stored, scheduled for webhook delivery, mailed and
+	// recorded as in-app notifications.
+	emailNotifier := notify.EmailNotifier{
+		Mail:         notify.BuildMailer(cfg, logger),
+		Enabled:      cfg.NotifyEmailEnabled,
+		From:         cfg.NotifyEmailFrom,
+		TopicToggles: cfg.NotifyEmailTopics,
+	}
+	notificationsNotifier := &notifications.Notifier{
+		Svc:    &notifications.Service{Q: queries},
+		Orders: queries,
+		OnError: func(err error) {
+			if err != nil {
+				logger.Error().Err(err).Msg("record in-app notification")
+			}
+		},
+	}
+	bus := &events.Bus{
+		Store:     queries,
+		Scheduler: dispatcher,
+		Notifiers: []events.Notifier{emailNotifier, notificationsNotifier},
+	}
+	sweeper := &checkout.Sweeper{
+		Pool:     pool,
+		Q:        queries,
+		Locker:   &lock.Locker{R: redisClient, RetryBackoff: cfg.LockRetryBackoff},
+		LockTTL:  cfg.LockTTL,
+		Interval: cfg.ReservationSweepInterval,
+		Batch:    cfg.ReservationSweepBatch,
+		Events:   bus,
+		Logger:   &logger,
+	}
+	sweepCtx, cancelSweep := context.WithCancel(ctx)
+	var sweepers sync.WaitGroup
+	// Deferred last, so it runs first (LIFO): stop the sweeper and let its
+	// current batch finish before the Redis client and the pool close.
+	defer func() {
+		cancelSweep()
+		sweepers.Wait()
+	}()
+	if cfg.ReservationSweepInterval > 0 {
+		logger.Info().Dur("interval", cfg.ReservationSweepInterval).Int("batch", cfg.ReservationSweepBatch).Msg("reservation sweeper started")
+		sweepers.Add(1)
+		go func() {
+			defer sweepers.Done()
+			if err := sweeper.Run(sweepCtx); err != nil {
+				logger.Error().Err(err).Msg("reservation sweeper stopped with error")
+			}
+		}()
+	} else {
+		logger.Info().Msg("reservation sweeper disabled (RESERVATION_SWEEP_INTERVAL_SEC=0)")
 	}
 
 	logger.Info().Msg("worker starting")

@@ -87,6 +87,10 @@ On successful checkout, the backend automatically creates a payment intent via t
 
 If no payment provider is configured or intent creation fails, the order is still created with status `pending_payment`. In this case `paymentUrl` is an empty string and `paymentExpiry` is `null`. The provider error is logged server-side (`checkout: payment intent not created`) and the response is still `201 Created`; the stock reservation is kept. The customer can retry payment via `POST /api/v1/payments/intent` while the reservation is live. Once the reservation has expired (default 15 minutes, `PAYMENT_INTENT_EXPIRES_MIN`), that call returns `409 RESERVATION_EXPIRED`, releases the stock and cancels the order, so the customer must order again.
 
+### Expired reservations and `order.canceled`
+
+Before creating the order, `POST /api/v1/checkout` sweeps the tenant's lapsed stock reservations: their stock and flash-sale quota are returned, pending payments of the affected orders are expired, and orders still `pending_payment` (with no `PAID` payment) are cancelled. After the checkout transaction commits, the backend emits one `order.canceled` event per order the sweep actually cancelled, asynchronously (the response does not wait for it), with payload `orderId`, `paymentId: ""`, `status: "EXPIRED"`, `reason: "reservation_expired"`, `source: "reservation_sweep"`, and `userId`/`email` when known. The worker runs the same sweep periodically for every active tenant (`RESERVATION_SWEEP_INTERVAL_SEC`, default 60 s; see `docs/ops/RESERVATION_SWEEP.md`), so an expired order is cancelled within about one interval even without further checkout traffic; it emits the same event with the same `source`. `POST /api/v1/payments/intent` emits the same event with `source: "intent_guard"` when it cancels an order whose reservation expired. See the event table in [webhooks](webhooks.md). Stock is reserved in `variant_id` order, the same order every release path uses.
+
 ### Order Status Flow
 ```
 pending_payment → paid → packed → shipped → out_for_delivery → delivered

@@ -41,6 +41,15 @@ On success the backend updates the payment status and settles the order inside o
 
 **`REFUNDED` is terminal; provider refund notifications are acknowledged and ignored.** Once a payment is `REFUNDED` (set by `POST /api/v1/admin/payments/{id}/mark-refunded`, see [admin 6.21](admin.md)), any later delivery for it (a re-sent `settlement`, a `pending`, an `expire`) is answered `204 No Content` and writes nothing: no status change, no settlement, no `payment.refund_needed`, no voucher usage. A provider refund notification (Midtrans `refund`, or a `REFUNDED` status) is likewise answered `204` and ignored whatever the payment's state, so the admin action stays the single writer of `REFUNDED` on this path. Every refund-needed payment also increments the Prometheus counter `toko_payment_refund_needed_total{provider,reason}` (alert `PaymentRefundNeeded`).
 
+**`order.canceled` event topics.** Every `order.canceled` domain event carries the same payload keys: `orderId`, `paymentId`, `status`, plus `userId` and `email` when the order has a customer; the expiry and admin paths add `reason` and/or `source`. Events are emitted only after the cancelling transaction commits, and an order is reported only when its `PENDING_PAYMENT -> CANCELLED` transition actually happened.
+
+| Emitter | `status` | `paymentId` | `reason` | `source` |
+|---------|----------|-------------|----------|----------|
+| Payment webhook (`FAILED` / `EXPIRED` notification cancels a pending order) | payment status (`FAILED` / `EXPIRED`) | the payment | (absent) | (absent) |
+| `POST /payments/intent` payable guard (reservation expired, `409 RESERVATION_EXPIRED`) | `EXPIRED` | `""` | `reservation_expired` | `intent_guard` |
+| Expired-reservation sweep (inside `POST /checkout`, and the worker's periodic sweep; see [checkout](checkout.md)) | `EXPIRED` | `""` | `reservation_expired` | `reservation_sweep` |
+| Admin `PATCH /admin/orders/{id}/status` to `CANCELLED` | `CANCELLED` | `""` | (absent) | `admin` |
+
 **Common Error Response:**
 
 ```json

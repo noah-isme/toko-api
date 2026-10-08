@@ -106,3 +106,17 @@ UPDATE vouchers
 SET used_count = used_count + 1
 WHERE code = $1
   AND (usage_limit IS NULL OR used_count < usage_limit);
+
+-- Keyset-paged variant of ListExpiredInventoryReservationsForTenant for the
+-- worker's periodic sweep: at most limit_value rows with id > after_id, locked
+-- in id order (the global lock order).
+-- name: ListExpiredInventoryReservationsForTenantBatch :many
+SELECT *
+FROM inventory_reservations
+WHERE tenant_id = sqlc.arg(tenant_id)
+  AND status = 'RESERVED'
+  AND expires_at <= now()
+  AND id > sqlc.arg(after_id)
+ORDER BY id
+LIMIT sqlc.arg(limit_value)
+FOR UPDATE;

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -44,6 +45,7 @@ type webhookDB struct {
 	commitErr      error
 
 	flashCommits, flashReleases, stockReleases, paidTransitions int
+	releasedVariants                                            []pgtype.UUID
 
 	// voucher state behind the voucher.SettleQueries methods
 	voucher            *dbgen.Voucher
@@ -167,8 +169,9 @@ func (q stubWebhookQueries) UpdateOrderStatusIfAllowedForTenant(_ context.Contex
 	return q.db.order.ID, nil
 }
 
-func (q stubWebhookQueries) ReleaseVariantStock(context.Context, dbgen.ReleaseVariantStockParams) error {
+func (q stubWebhookQueries) ReleaseVariantStock(_ context.Context, arg dbgen.ReleaseVariantStockParams) error {
 	q.db.stockReleases++
+	q.db.releasedVariants = append(q.db.releasedVariants, arg.ID)
 	return nil
 }
 
@@ -823,4 +826,47 @@ func TestNormaliseWebhookStatusRefunded(t *testing.T) {
 			t.Fatalf("normaliseWebhookStatus(%q) = %s, want REFUNDED", in, got)
 		}
 	}
+}
+
+// The FAILED/EXPIRED release path returns stock in variant_id order even when
+// the reservations were locked (by id) in the opposite variant order.
+func TestWebhookExpiredReleasesInVariantOrder(t *testing.T) {
+	f := newWebhookFixture(t, "EXPIRED")
+	low, high := variantUUID(0x01), variantUUID(0xf0)
+	f.db.reservations[0].VariantID = high
+	second := reservation(dbgen.InventoryReservationStatusRESERVED, time.Now().Add(10*time.Minute))
+	second.OrderID, second.TenantID, second.VariantID = f.db.order.ID, f.db.order.TenantID, low
+	f.db.reservations = append(f.db.reservations, second)
+	if rec := f.deliver(t, f.h, `{"n":"variant-order"}`); rec.Code != http.StatusNoContent {
+		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if len(f.db.releasedVariants) != 2 || f.db.releasedVariants[0] != low || f.db.releasedVariants[1] != high {
+		t.Fatalf("released variants = %v, want [low high]", f.db.releasedVariants)
+	}
+}
+
+// The webhook's order.canceled payload keeps its shape: orderId, paymentId,
+// status (the payment status), userId, email; no reason or source.
+func TestWebhookOrderCanceledPayload(t *testing.T) {
+	f := newWebhookFixture(t, "EXPIRED")
+	if rec := f.deliver(t, f.h, `{"n":"canceled-payload"}`); rec.Code != http.StatusNoContent {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	for i, topic := range f.events.topics {
+		if topic != events.TopicOrderCanceled {
+			continue
+		}
+		want := map[string]any{
+			"orderId":   cart.UUIDString(f.db.order.ID),
+			"paymentId": cart.UUIDString(f.db.payment.ID),
+			"status":    "EXPIRED",
+			"userId":    cart.UUIDString(f.db.order.UserID),
+			"email":     "buyer@example.com",
+		}
+		if !reflect.DeepEqual(f.events.payloads[i], want) {
+			t.Fatalf("payload = %v, want %v", f.events.payloads[i], want)
+		}
+		return
+	}
+	t.Fatalf("no order.canceled event: %v", f.events.topics)
 }

@@ -209,7 +209,8 @@ func (s *Service) Create(ctx context.Context, userID *string, in Input) (Output,
 	// Expire lapsed reservations and cancel their unpaid orders first. Only a
 	// failure to list them aborts this checkout; per-order failures are
 	// isolated in savepoints and logged.
-	if err := sweepExpiredReservations(ctx, newTxSweepQueries(s.Q, tx), s.Logger, tID); err != nil {
+	swept, err := sweepExpiredReservations(ctx, newTxSweepQueries(s.Q, tx), s.Logger, tID, pgtype.UUID{}, 0)
+	if err != nil {
 		return Output{}, err
 	}
 
@@ -286,6 +287,11 @@ func (s *Service) Create(ctx context.Context, userID *string, in Input) (Output,
 		if !it.VariantID.Valid {
 			return Output{}, fmt.Errorf("product %s has no inventory variant", cart.UUIDString(it.ProductID))
 		}
+	}
+	// Reserve in variant_id order (order items above keep the cart order), the
+	// order every release path uses, so a concurrent sweep, guard or webhook
+	// locks product_variants rows in the same order as this checkout.
+	for _, it := range reservationOrder(items) {
 		if _, err := qtx.ReserveVariantStock(ctx, dbgen.ReserveVariantStockParams{ID: it.VariantID, Qty: it.Qty}); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return Output{}, fmt.Errorf("insufficient stock for %s", it.Title)
@@ -320,6 +326,9 @@ func (s *Service) Create(ctx context.Context, userID *string, in Input) (Output,
 	if err := tx.Commit(ctx); err != nil {
 		return Output{}, err
 	}
+	// The sweep's cancellations are durable now; announce them off the
+	// request path.
+	s.emitExpiredCancellationsAsync(ctx, tID, swept.Cancelled)
 
 	out := Output{
 		OrderID:       cart.UUIDString(order.ID),

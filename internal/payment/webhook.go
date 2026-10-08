@@ -362,6 +362,7 @@ func (h Webhook) Handle(w http.ResponseWriter, r *http.Request) {
 		h.emitRefundNeeded(ctx, res)
 	}
 	if h.Events != nil {
+		canceled := events.OrderCanceled{OrderID: order.ID, PaymentID: payment.ID, Status: string(newStatus), UserID: order.UserID}
 		payload := map[string]any{
 			"orderId":   cart.UUIDString(order.ID),
 			"paymentId": cart.UUIDString(payment.ID),
@@ -372,6 +373,7 @@ func (h Webhook) Handle(w http.ResponseWriter, r *http.Request) {
 		}
 		if user, err := store.GetUserByID(ctx, order.UserID); err == nil && user.Email != "" {
 			payload["email"] = user.Email
+			canceled.Email = user.Email
 		}
 		switch newStatus {
 		case dbgen.PaymentStatusPAID:
@@ -383,12 +385,12 @@ func (h Webhook) Handle(w http.ResponseWriter, r *http.Request) {
 		case dbgen.PaymentStatusFAILED:
 			_, _ = h.Events.Emit(ctx, events.TopicPaymentFailed, order.ID, payload)
 			if res.orderCanceled {
-				_, _ = h.Events.Emit(ctx, events.TopicOrderCanceled, order.ID, payload)
+				_, _ = h.Events.Emit(ctx, events.TopicOrderCanceled, order.ID, events.OrderCanceledPayload(canceled))
 			}
 		case dbgen.PaymentStatusEXPIRED:
 			_, _ = h.Events.Emit(ctx, events.TopicPaymentExpired, order.ID, payload)
 			if res.orderCanceled {
-				_, _ = h.Events.Emit(ctx, events.TopicOrderCanceled, order.ID, payload)
+				_, _ = h.Events.Emit(ctx, events.TopicOrderCanceled, order.ID, events.OrderCanceledPayload(canceled))
 			}
 		}
 	}
@@ -483,7 +485,10 @@ func (h Webhook) settleInTx(ctx context.Context, q webhookQueries, tenantID, ord
 			}
 		}
 	case dbgen.PaymentStatusFAILED, dbgen.PaymentStatusEXPIRED:
-		for _, reservation := range reservations {
+		// Release in variant_id order, like checkout and every other release
+		// path, so concurrent transactions lock product_variants rows in one
+		// order (the reservation rows themselves are already locked by id).
+		for _, reservation := range sortedByVariant(reservations) {
 			if _, transitionErr := q.TransitionInventoryReservation(ctx, dbgen.TransitionInventoryReservationParams{
 				ID: reservation.ID, FromStatus: dbgen.InventoryReservationStatusRESERVED, ToStatus: dbgen.InventoryReservationStatusRELEASED,
 			}); transitionErr == nil {

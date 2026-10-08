@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"reflect"
 	"testing"
 	"time"
 
@@ -11,8 +12,10 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/noah-isme/backend-toko/internal/cart"
 	"github.com/noah-isme/backend-toko/internal/common"
 	dbgen "github.com/noah-isme/backend-toko/internal/db/gen"
+	"github.com/noah-isme/backend-toko/internal/events"
 )
 
 type guardStubQueries struct {
@@ -28,6 +31,8 @@ type guardStubQueries struct {
 	flashReleases  int
 	paymentExpires int
 	cancels        int
+
+	releasedVariants []pgtype.UUID
 }
 
 func (q *guardStubQueries) ListInventoryReservationsByOrderForUpdate(_ context.Context, arg dbgen.ListInventoryReservationsByOrderForUpdateParams) ([]dbgen.InventoryReservation, error) {
@@ -46,8 +51,9 @@ func (q *guardStubQueries) TransitionInventoryReservation(_ context.Context, arg
 	return dbgen.InventoryReservation{}, pgx.ErrNoRows
 }
 
-func (q *guardStubQueries) ReleaseVariantStock(context.Context, dbgen.ReleaseVariantStockParams) error {
+func (q *guardStubQueries) ReleaseVariantStock(_ context.Context, arg dbgen.ReleaseVariantStockParams) error {
 	q.stockReleases++
+	q.releasedVariants = append(q.releasedVariants, arg.ID)
 	return nil
 }
 
@@ -240,16 +246,16 @@ func TestGuardPayableReturnsEarliestLiveExpiry(t *testing.T) {
 		reservation(dbgen.InventoryReservationStatusRESERVED, early),
 	}}
 	order := dbgen.Order{ID: pgUUID(), Status: dbgen.OrderStatusPENDINGPAYMENT}
-	liveUntil, err := guardPayable(context.Background(), q, pgUUID(), order, now)
+	res, err := guardPayable(context.Background(), q, pgUUID(), order, now)
 	if err != nil {
 		t.Fatalf("expected nil, got %v", err)
 	}
-	if !liveUntil.Equal(early) {
-		t.Fatalf("liveUntil = %v, want %v", liveUntil, early)
+	if !res.LiveUntil.Equal(early) || res.Cancelled {
+		t.Fatalf("result = %+v, want LiveUntil %v and not cancelled", res, early)
 	}
-	liveUntil, err = guardPayable(context.Background(), &guardStubQueries{}, pgUUID(), order, now)
-	if err != nil || !liveUntil.IsZero() {
-		t.Fatalf("zero rows: liveUntil=%v err=%v, want zero/nil", liveUntil, err)
+	res, err = guardPayable(context.Background(), &guardStubQueries{}, pgUUID(), order, now)
+	if err != nil || !res.LiveUntil.IsZero() {
+		t.Fatalf("zero rows: liveUntil=%v err=%v, want zero/nil", res.LiveUntil, err)
 	}
 }
 
@@ -272,5 +278,83 @@ func TestCapIntentTTL(t *testing.T) {
 				t.Fatalf("capIntentTTL = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// Cancelled reports whether the guard's cancel transition returned a row:
+// true in the expiry case, false when the order was no longer cancellable.
+func TestGuardPayableReportsCancelled(t *testing.T) {
+	expired := func() []dbgen.InventoryReservation {
+		return []dbgen.InventoryReservation{reservation(dbgen.InventoryReservationStatusRESERVED, time.Now().Add(-time.Minute))}
+	}
+	order := dbgen.Order{ID: pgUUID(), Status: dbgen.OrderStatusPENDINGPAYMENT}
+
+	res, err := guardPayable(context.Background(), &guardStubQueries{rows: expired()}, pgUUID(), order, time.Now())
+	if !isAppCode(err, CodeReservationExpired) || !res.Cancelled {
+		t.Fatalf("expiry: res=%+v err=%v, want Cancelled and RESERVATION_EXPIRED", res, err)
+	}
+
+	res, err = guardPayable(context.Background(), &guardStubQueries{rows: expired(), cancelErr: pgx.ErrNoRows}, pgUUID(), order, time.Now())
+	if !isAppCode(err, CodeReservationExpired) || res.Cancelled {
+		t.Fatalf("cancel ErrNoRows: res=%+v err=%v, want not cancelled and RESERVATION_EXPIRED", res, err)
+	}
+
+	res, err = guardPayable(context.Background(), &guardStubQueries{rows: expired(), dbOrderStatus: dbgen.OrderStatusPAID}, pgUUID(), order, time.Now())
+	if !isAppCode(err, CodeReservationExpired) || res.Cancelled {
+		t.Fatalf("order already PAID: res=%+v err=%v, want not cancelled", res, err)
+	}
+}
+
+func isAppCode(err error, code string) bool {
+	var appErr *common.AppError
+	return errors.As(err, &appErr) && appErr.Code == code
+}
+
+// The guard releases stock in variant_id order whatever order the rows were
+// locked in, like checkout and the other release paths.
+func TestGuardPayableReleasesInVariantOrder(t *testing.T) {
+	low, high := variantUUID(0x01), variantUUID(0xf0)
+	past := time.Now().Add(-time.Minute)
+	first := reservation(dbgen.InventoryReservationStatusRESERVED, past)
+	first.VariantID = high
+	second := reservation(dbgen.InventoryReservationStatusRESERVED, past)
+	second.VariantID = low
+	q := &guardStubQueries{rows: []dbgen.InventoryReservation{first, second}}
+	order := dbgen.Order{ID: pgUUID(), Status: dbgen.OrderStatusPENDINGPAYMENT}
+	if _, err := guardPayable(context.Background(), q, pgUUID(), order, time.Now()); !isAppCode(err, CodeReservationExpired) {
+		t.Fatalf("expected RESERVATION_EXPIRED, got %v", err)
+	}
+	if len(q.releasedVariants) != 2 || q.releasedVariants[0] != low || q.releasedVariants[1] != high {
+		t.Fatalf("released variants = %v, want [low high]", q.releasedVariants)
+	}
+}
+
+// variantUUID returns a UUID whose first byte is lead, so tests can control
+// byte order.
+func variantUUID(lead byte) pgtype.UUID {
+	id := uuid.New()
+	id[0] = lead
+	return pgtype.UUID{Bytes: id, Valid: true}
+}
+
+// The intent guard's order.canceled payload: the webhook's keys plus reason
+// and source, status EXPIRED and an empty paymentId.
+func TestEmitGuardCancellationPayload(t *testing.T) {
+	rec := &eventRecorder{}
+	s := &Service{Events: &events.Bus{Store: rec}}
+	order := dbgen.Order{ID: pgUUID(), Status: dbgen.OrderStatusCANCELLED}
+	s.emitGuardCancellation(context.Background(), order)
+	if len(rec.topics) != 1 || rec.topics[0] != events.TopicOrderCanceled {
+		t.Fatalf("topics = %v, want one order.canceled", rec.topics)
+	}
+	want := map[string]any{
+		"orderId":   cart.UUIDString(order.ID),
+		"paymentId": "",
+		"status":    "EXPIRED",
+		"reason":    "reservation_expired",
+		"source":    "intent_guard",
+	}
+	if !reflect.DeepEqual(rec.payloads[0], want) {
+		t.Fatalf("payload = %v, want %v", rec.payloads[0], want)
 	}
 }

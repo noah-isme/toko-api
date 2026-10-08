@@ -125,11 +125,17 @@ type Config struct {
 	LockTTL                    time.Duration
 	LockRetryBackoff           time.Duration
 	WorkerShutdownGrace        time.Duration
-	WorkerHeartbeatInterval    time.Duration
-	WorkerJobSoftDeadline      time.Duration
-	APIMaxShutdownGrace        time.Duration
-	EnableAPIEmbeddedWorkers   bool
-	AdminDLQPageSize           int
+	// ReservationSweepInterval is how often the worker sweeps expired stock
+	// reservations (RESERVATION_SWEEP_INTERVAL_SEC, default 60; 0 disables).
+	ReservationSweepInterval time.Duration
+	// ReservationSweepBatch caps the reservations one sweep transaction
+	// handles (RESERVATION_SWEEP_BATCH, default 200).
+	ReservationSweepBatch    int
+	WorkerHeartbeatInterval  time.Duration
+	WorkerJobSoftDeadline    time.Duration
+	APIMaxShutdownGrace      time.Duration
+	EnableAPIEmbeddedWorkers bool
+	AdminDLQPageSize         int
 }
 
 // Load reads configuration from environment variables and optional .env files.
@@ -269,6 +275,8 @@ func Load() (*Config, error) {
 		LockTTL:                    time.Duration(parsePositiveIntAllowZero(k.String("LOCK_TTL_SEC"), 45)) * time.Second,
 		LockRetryBackoff:           time.Duration(parsePositiveIntAllowZero(k.String("LOCK_RETRY_MS"), 80)) * time.Millisecond,
 		WorkerShutdownGrace:        time.Duration(parsePositiveIntAllowZero(k.String("WORKER_SHUTDOWN_GRACE_SEC"), 25)) * time.Second,
+		ReservationSweepInterval:   time.Duration(parsePositiveIntAllowZero(k.String("RESERVATION_SWEEP_INTERVAL_SEC"), 60)) * time.Second,
+		ReservationSweepBatch:      parsePositiveInt(k.String("RESERVATION_SWEEP_BATCH"), 200),
 		WorkerHeartbeatInterval:    time.Duration(parsePositiveIntAllowZero(k.String("WORKER_HEARTBEAT_SEC"), 5)) * time.Second,
 		WorkerJobSoftDeadline:      time.Duration(parsePositiveIntAllowZero(k.String("WORKER_JOB_SOFT_DEADLINE_SEC"), 20)) * time.Second,
 		APIMaxShutdownGrace:        time.Duration(parsePositiveIntAllowZero(k.String("API_MAX_SHUTDOWN_GRACE_SEC"), 15)) * time.Second,

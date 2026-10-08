@@ -32,6 +32,16 @@ spec:
                 name: backend-toko-secrets
             - configMapRef:
                 name: backend-toko-config
+          env:
+            # Periodic expired-reservation sweep (docs/ops/RESERVATION_SWEEP.md).
+            # Only active tenants are swept; with 2 replicas each tenant is
+            # guarded by a Redis try-lock and the losing replica skips that tick.
+            # "0" disables the sweep.
+            - name: RESERVATION_SWEEP_INTERVAL_SEC
+              value: "60"
+            # Reservations handled per sweep transaction (keyset-paged).
+            - name: RESERVATION_SWEEP_BATCH
+              value: "200"
           resources:
             requests:
               cpu: "150m"

@@ -142,23 +142,24 @@ func (h *AdminHandler) cancelPending(ctx context.Context, tenantID, orderID pgty
 }
 
 // emitCanceled announces order.canceled after the cancellation is durable.
-// The payload follows the payment webhook's order.canceled shape plus source.
+// The payload is events.OrderCanceledPayload with source admin (paymentId
+// is empty: an admin cancellation is not tied to one payment).
 func (h *AdminHandler) emitCanceled(ctx context.Context, ord dbgen.Order) {
 	if h.Events == nil {
 		return
 	}
-	payload := map[string]any{
-		"orderId": cart.UUIDString(ord.ID),
-		"status":  string(dbgen.OrderStatusCANCELLED),
-		"source":  "admin",
+	ev := events.OrderCanceled{
+		OrderID: ord.ID,
+		Status:  string(dbgen.OrderStatusCANCELLED),
+		UserID:  ord.UserID,
+		Source:  events.OrderCanceledSourceAdmin,
 	}
 	if ord.UserID.Valid {
-		payload["userId"] = cart.UUIDString(ord.UserID)
-		if user, err := h.Q.GetUserByID(ctx, ord.UserID); err == nil && user.Email != "" {
-			payload["email"] = user.Email
+		if user, err := h.Q.GetUserByID(ctx, ord.UserID); err == nil {
+			ev.Email = user.Email
 		}
 	}
-	_, _ = h.Events.Emit(ctx, events.TopicOrderCanceled, ord.ID, payload)
+	_, _ = h.Events.Emit(ctx, events.TopicOrderCanceled, ord.ID, events.OrderCanceledPayload(ev))
 }
 
 func tenantFromContext(ctx context.Context) (pgtype.UUID, bool) {

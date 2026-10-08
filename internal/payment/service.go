@@ -22,6 +22,7 @@ import (
 	"github.com/noah-isme/backend-toko/internal/cart"
 	"github.com/noah-isme/backend-toko/internal/common"
 	dbgen "github.com/noah-isme/backend-toko/internal/db/gen"
+	"github.com/noah-isme/backend-toko/internal/events"
 	"github.com/noah-isme/backend-toko/internal/lock"
 	"github.com/noah-isme/backend-toko/internal/obs"
 	"github.com/noah-isme/backend-toko/internal/tenant"
@@ -46,6 +47,9 @@ type Service struct {
 	// LockAcquireTimeout bounds the wait for the per-order lock; <= 0 means
 	// 20 s (provider timeout 15 s + 5 s).
 	LockAcquireTimeout time.Duration
+	// Events receives order.canceled when the payable guard cancels an order
+	// whose reservation expired. Nil skips the event.
+	Events *events.Bus
 
 	nilLockerWarn sync.Once
 }
@@ -250,12 +254,16 @@ func (s *Service) createIntentLocked(ctx context.Context, tenantUUID, orderUUID 
 	// Refuse a payment for an order whose stock reservation is gone, and cancel
 	// it, before reusing or creating an intent.
 	if s.Pool != nil {
-		liveUntil, err := s.runPayableGuard(ctx, tenantUUID, order)
+		guard, err := s.runPayableGuard(ctx, tenantUUID, order)
+		if guard.Cancelled {
+			// The guard's transaction committed the cancellation.
+			s.emitGuardCancellation(ctx, order)
+		}
 		if err != nil {
 			return zero, err
 		}
 		// The provider intent must not outlive the stock reservation.
-		ttl = capIntentTTL(ttl, liveUntil, time.Now())
+		ttl = capIntentTTL(ttl, guard.LiveUntil, time.Now())
 	} else if s.Logger != nil {
 		s.Logger.Warn().Str("orderId", orderID).Msg("payment: no database pool configured; payable guard skipped")
 	}

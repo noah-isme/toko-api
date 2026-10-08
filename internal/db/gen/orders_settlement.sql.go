@@ -132,6 +132,58 @@ func (q *Queries) ListExpiredInventoryReservationsForTenant(ctx context.Context,
 	return items, nil
 }
 
+const listExpiredInventoryReservationsForTenantBatch = `-- name: ListExpiredInventoryReservationsForTenantBatch :many
+SELECT id, tenant_id, order_id, product_id, variant_id, qty, status, expires_at, created_at, updated_at
+FROM inventory_reservations
+WHERE tenant_id = $1
+  AND status = 'RESERVED'
+  AND expires_at <= now()
+  AND id > $2
+ORDER BY id
+LIMIT $3
+FOR UPDATE
+`
+
+type ListExpiredInventoryReservationsForTenantBatchParams struct {
+	TenantID   pgtype.UUID `json:"tenant_id"`
+	AfterID    pgtype.UUID `json:"after_id"`
+	LimitValue int32       `json:"limit_value"`
+}
+
+// Keyset-paged variant of ListExpiredInventoryReservationsForTenant for the
+// worker's periodic sweep: at most limit_value rows with id > after_id, locked
+// in id order (the global lock order).
+func (q *Queries) ListExpiredInventoryReservationsForTenantBatch(ctx context.Context, arg ListExpiredInventoryReservationsForTenantBatchParams) ([]InventoryReservation, error) {
+	rows, err := q.db.Query(ctx, listExpiredInventoryReservationsForTenantBatch, arg.TenantID, arg.AfterID, arg.LimitValue)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []InventoryReservation
+	for rows.Next() {
+		var i InventoryReservation
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.OrderID,
+			&i.ProductID,
+			&i.VariantID,
+			&i.Qty,
+			&i.Status,
+			&i.ExpiresAt,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listInventoryReservationsByOrder = `-- name: ListInventoryReservationsByOrder :many
 SELECT id, tenant_id, order_id, product_id, variant_id, qty, status, expires_at, created_at, updated_at
 FROM inventory_reservations

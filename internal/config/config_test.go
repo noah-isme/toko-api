@@ -191,3 +191,32 @@ func TestLoadLockTTLFallsBackWhenZero(t *testing.T) {
 		t.Fatalf("LockTTL = %s, want 10s", cfg.LockTTL)
 	}
 }
+
+func TestLoadReservationSweepSettings(t *testing.T) {
+	t.Setenv("APP_ENV", "development")
+	t.Setenv("DATABASE_URL", "postgres://user:pass@localhost:5432/toko")
+	t.Setenv("REDIS_URL", "redis://localhost:6379")
+	t.Setenv("JWT_SECRET", "development-secret")
+
+	cases := []struct {
+		interval, batch string
+		wantInterval    time.Duration
+		wantBatch       int
+	}{
+		{"", "", 60 * time.Second, 200},
+		{"0", "0", 0, 200}, // 0 disables the sweep; a zero batch keeps the default
+		{"5", "2", 5 * time.Second, 2},
+	}
+	for _, tc := range cases {
+		t.Setenv("RESERVATION_SWEEP_INTERVAL_SEC", tc.interval)
+		t.Setenv("RESERVATION_SWEEP_BATCH", tc.batch)
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if cfg.ReservationSweepInterval != tc.wantInterval || cfg.ReservationSweepBatch != tc.wantBatch {
+			t.Fatalf("interval=%q batch=%q: got %s/%d, want %s/%d", tc.interval, tc.batch,
+				cfg.ReservationSweepInterval, cfg.ReservationSweepBatch, tc.wantInterval, tc.wantBatch)
+		}
+	}
+}

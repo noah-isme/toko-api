@@ -1,11 +1,9 @@
 package checkout
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"sort"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -54,10 +52,7 @@ func CancelPendingOrder(ctx context.Context, q CancelQueries, tenantID, orderID 
 		}
 		released = append(released, r)
 	}
-	sort.SliceStable(released, func(i, j int) bool {
-		return bytes.Compare(released[i].VariantID.Bytes[:], released[j].VariantID.Bytes[:]) < 0
-	})
-	for _, r := range released {
+	for _, r := range sortedByVariant(released) {
 		if err := q.ReleaseVariantStock(ctx, dbgen.ReleaseVariantStockParams{ID: r.VariantID, Qty: r.Qty}); err != nil {
 			return false, fmt.Errorf("release variant stock: %w", err)
 		}

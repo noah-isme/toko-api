@@ -110,8 +110,14 @@ func TestSweepSavepointIsolatesOrderFailure(t *testing.T) {
 
 	logger := zerolog.New(zerolog.NewTestWriter(t))
 	q := faultySweepQueries{sweepQueries: newTxSweepQueries(dbgen.New(pool), tx), failOrder: pgtype.UUID{Bytes: orderA, Valid: true}, t: t}
-	if err := sweepExpiredReservations(ctx, q, &logger, pgtype.UUID{Bytes: tenantID, Valid: true}); err != nil {
+	page, err := sweepExpiredReservations(ctx, q, &logger, pgtype.UUID{Bytes: tenantID, Valid: true}, pgtype.UUID{}, 0)
+	if err != nil {
 		t.Fatalf("sweep: %v", err)
+	}
+	cancelled := page.Cancelled
+	// Only B was cancelled: A's cancel savepoint was rolled back.
+	if len(cancelled) != 1 || cancelled[0].Bytes != orderB {
+		t.Fatalf("cancelled orders = %v, want only B %s", cancelled, orderB)
 	}
 	// The customer's checkout continues on the same outer transaction. If the
 	// failed statement had not been confined to its savepoint this would fail

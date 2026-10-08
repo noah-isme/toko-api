@@ -112,3 +112,6 @@
 - Without the secret the API accepts courier webhooks only when `APP_ENV=development` (one warning log per request) and answers `401 UNAUTHORIZED` in every other environment, so a staging/production deploy without it rejects all courier callbacks.
 - The API logs `SHIPPING_WEBHOOK_SECRET is not set: courier webhooks are rejected outside development` at startup whenever it is unset. `APP_ENV` defaults to `development`, so treat that warning on a deployed instance as a misconfiguration (set `APP_ENV` and the secret).
 - Rotation: deploy the new value to the API and the courier at the same time; requests with the old value get `401` until the courier switches (couriers retry failed callbacks).
+
+## Reservation sweep (worker)
+- The worker cancels unpaid orders whose stock reservation expired and returns their stock, for every active tenant, every `RESERVATION_SWEEP_INTERVAL_SEC` (default 60, `0` disables). Details, replica behaviour and diagnostic SQL: [RESERVATION_SWEEP.md](RESERVATION_SWEEP.md).

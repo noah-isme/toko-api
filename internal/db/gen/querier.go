@@ -189,6 +189,8 @@ type Querier interface {
 	InsertVoucherUsage(ctx context.Context, arg InsertVoucherUsageParams) error
 	InsertWebhookDlq(ctx context.Context, arg InsertWebhookDlqParams) (WebhookDlq, error)
 	ListActiveEndpointsForTopic(ctx context.Context, topic string) ([]WebhookEndpoint, error)
+	// Tenants the worker's reservation sweep visits. Only active tenants are swept.
+	ListActiveTenantIDs(ctx context.Context) ([]pgtype.UUID, error)
 	ListAddressesByUser(ctx context.Context, arg ListAddressesByUserParams) ([]Address, error)
 	ListAuditLogs(ctx context.Context, arg ListAuditLogsParams) ([]AuditLog, error)
 	// Filtered variants back the admin audit-log screen. Each filter is skipped when
@@ -203,6 +205,10 @@ type Querier interface {
 	ListCategories(ctx context.Context, tenantID pgtype.UUID) ([]ListCategoriesRow, error)
 	ListDomainEventsByTopic(ctx context.Context, arg ListDomainEventsByTopicParams) ([]ListDomainEventsByTopicRow, error)
 	ListExpiredInventoryReservationsForTenant(ctx context.Context, tenantID pgtype.UUID) ([]InventoryReservation, error)
+	// Keyset-paged variant of ListExpiredInventoryReservationsForTenant for the
+	// worker's periodic sweep: at most limit_value rows with id > after_id, locked
+	// in id order (the global lock order).
+	ListExpiredInventoryReservationsForTenantBatch(ctx context.Context, arg ListExpiredInventoryReservationsForTenantBatchParams) ([]InventoryReservation, error)
 	ListFavorites(ctx context.Context, arg ListFavoritesParams) ([]ListFavoritesRow, error)
 	ListImagesByProduct(ctx context.Context, productID pgtype.UUID) ([]ProductImage, error)
 	ListInventoryReservationsByOrder(ctx context.Context, orderID pgtype.UUID) ([]InventoryReservation, error)

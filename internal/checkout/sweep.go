@@ -1,9 +1,12 @@
 package checkout
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"sort"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -19,6 +22,7 @@ import (
 // checkout transaction (a failed statement puts a Postgres tx in 25P02).
 type sweepQueries interface {
 	ListExpiredInventoryReservationsForTenant(ctx context.Context, tenantID pgtype.UUID) ([]dbgen.InventoryReservation, error)
+	ListExpiredInventoryReservationsForTenantBatch(ctx context.Context, arg dbgen.ListExpiredInventoryReservationsForTenantBatchParams) ([]dbgen.InventoryReservation, error)
 	TransitionInventoryReservation(ctx context.Context, arg dbgen.TransitionInventoryReservationParams) (dbgen.InventoryReservation, error)
 	ReleaseVariantStock(ctx context.Context, arg dbgen.ReleaseVariantStockParams) error
 	ReleaseFlashSaleReservations(ctx context.Context, orderID pgtype.UUID) error
@@ -56,16 +60,51 @@ func (t txSweepQueries) InSavepoint(ctx context.Context, fn func(q sweepQueries)
 	return nil
 }
 
+// sweepPage is the outcome of one sweepExpiredReservations call.
+type sweepPage struct {
+	// Cancelled lists the orders actually cancelled: their savepoint committed
+	// and the PENDING_PAYMENT -> CANCELLED transition returned a row.
+	Cancelled []pgtype.UUID
+	// Listed is the number of expired reservations the listing returned and
+	// LastID the highest of their ids (unchanged afterID when none), so a
+	// batched caller can page with id > LastID.
+	Listed int
+	LastID pgtype.UUID
+}
+
 // sweepExpiredReservations expires the tenant's lapsed RESERVED rows, returns
 // their stock and flash-sale quota, and then cancels the affected orders.
 // Lock order is the global one: the listing locks every expired reservation
 // (ORDER BY id) first; payment and order rows are locked per order afterwards.
 // Only the listing itself can fail the caller's checkout; each order's release
 // and cancel run in savepoints that are rolled back and logged on error.
-func sweepExpiredReservations(ctx context.Context, q sweepQueries, logger *zerolog.Logger, tenantID pgtype.UUID) error {
-	expired, err := q.ListExpiredInventoryReservationsForTenant(ctx, tenantID)
+//
+// batch <= 0 lists every expired row (the in-checkout sweep); batch > 0 lists
+// at most batch rows with id > afterID (the worker's keyset-paged sweep; an
+// invalid afterID starts from the lowest id). The caller announces
+// order.canceled for the returned Cancelled orders once its transaction
+// commits.
+func sweepExpiredReservations(ctx context.Context, q sweepQueries, logger *zerolog.Logger, tenantID, afterID pgtype.UUID, batch int) (sweepPage, error) {
+	var (
+		expired []dbgen.InventoryReservation
+		err     error
+	)
+	if batch > 0 {
+		if !afterID.Valid {
+			afterID = pgtype.UUID{Valid: true} // all-zero uuid sorts first
+		}
+		expired, err = q.ListExpiredInventoryReservationsForTenantBatch(ctx, dbgen.ListExpiredInventoryReservationsForTenantBatchParams{
+			TenantID: tenantID, AfterID: afterID, LimitValue: int32(min(batch, math.MaxInt32)),
+		})
+	} else {
+		expired, err = q.ListExpiredInventoryReservationsForTenant(ctx, tenantID)
+	}
 	if err != nil {
-		return fmt.Errorf("list expired reservations: %w", err)
+		return sweepPage{}, fmt.Errorf("list expired reservations: %w", err)
+	}
+	page := sweepPage{Listed: len(expired), LastID: afterID}
+	if len(expired) > 0 {
+		page.LastID = expired[len(expired)-1].ID
 	}
 	var orderIDs []pgtype.UUID
 	byOrder := map[[16]byte][]dbgen.InventoryReservation{}
@@ -87,11 +126,16 @@ func sweepExpiredReservations(ctx context.Context, q sweepQueries, logger *zerol
 		}
 		released = append(released, orderID)
 	}
-	return cancelOrdersWithExpiredStock(ctx, q, logger, tenantID, released)
+	page.Cancelled = cancelOrdersWithExpiredStock(ctx, q, logger, tenantID, released)
+	return page, nil
 }
 
+// releaseExpiredRows expires the order's rows and returns their stock. Rows
+// are processed in variant_id order (then id), the order checkout reserves
+// and every other release path uses, so concurrent transactions lock
+// product_variants rows in one order.
 func releaseExpiredRows(ctx context.Context, q sweepQueries, orderID pgtype.UUID, rows []dbgen.InventoryReservation) error {
-	for _, r := range rows {
+	for _, r := range sortedByVariant(rows) {
 		if _, err := q.TransitionInventoryReservation(ctx, dbgen.TransitionInventoryReservationParams{
 			ID: r.ID, FromStatus: dbgen.InventoryReservationStatusRESERVED, ToStatus: dbgen.InventoryReservationStatusEXPIRED,
 		}); err != nil {
@@ -110,48 +154,86 @@ func releaseExpiredRows(ctx context.Context, q sweepQueries, orderID pgtype.UUID
 	return nil
 }
 
+// sortedByVariant returns a copy of rows ordered by variant_id, then id.
+func sortedByVariant(rows []dbgen.InventoryReservation) []dbgen.InventoryReservation {
+	out := append([]dbgen.InventoryReservation(nil), rows...)
+	sort.SliceStable(out, func(i, j int) bool {
+		if c := bytes.Compare(out[i].VariantID.Bytes[:], out[j].VariantID.Bytes[:]); c != 0 {
+			return c < 0
+		}
+		return bytes.Compare(out[i].ID.Bytes[:], out[j].ID.Bytes[:]) < 0
+	})
+	return out
+}
+
+// reservationOrder returns a copy of the cart items ordered by variant_id
+// (then cart item id): checkout reserves stock in the same variant order the
+// release paths use.
+func reservationOrder(items []dbgen.ListCartItemsRow) []dbgen.ListCartItemsRow {
+	out := append([]dbgen.ListCartItemsRow(nil), items...)
+	sort.SliceStable(out, func(i, j int) bool {
+		if c := bytes.Compare(out[i].VariantID.Bytes[:], out[j].VariantID.Bytes[:]); c != 0 {
+			return c < 0
+		}
+		return bytes.Compare(out[i].ID.Bytes[:], out[j].ID.Bytes[:]) < 0
+	})
+	return out
+}
+
 // cancelOrdersWithExpiredStock cancels each order whose stock the sweep just
 // released, unless it already has a PAID payment. Per order, inside its own
 // savepoint: lock the latest payment, expire PENDING payments, then move the
 // order to CANCELLED only if it is still PENDING_PAYMENT. A failure is logged and
-// the order skipped; the function itself never fails the checkout.
-func cancelOrdersWithExpiredStock(ctx context.Context, q sweepQueries, logger *zerolog.Logger, tenantID pgtype.UUID, orderIDs []pgtype.UUID) error {
+// the order skipped; the function itself never fails the checkout. It returns
+// the orders that were cancelled: savepoint committed and the transition
+// returned a row.
+func cancelOrdersWithExpiredStock(ctx context.Context, q sweepQueries, logger *zerolog.Logger, tenantID pgtype.UUID, orderIDs []pgtype.UUID) []pgtype.UUID {
+	var cancelledIDs []pgtype.UUID
 	for _, orderID := range orderIDs {
+		var cancelled bool
 		err := q.InSavepoint(ctx, func(sq sweepQueries) error {
-			return cancelOrderWithExpiredStock(ctx, sq, tenantID, orderID)
+			var err error
+			cancelled, err = cancelOrderWithExpiredStock(ctx, sq, tenantID, orderID)
+			return err
 		})
 		if err != nil {
 			logWarn(logger, err, orderID, "checkout sweep: cancelling order with expired stock failed; order skipped")
+			continue
+		}
+		if cancelled {
+			cancelledIDs = append(cancelledIDs, orderID)
 		}
 	}
-	return nil
+	return cancelledIDs
 }
 
-func cancelOrderWithExpiredStock(ctx context.Context, q sweepQueries, tenantID, orderID pgtype.UUID) error {
+// cancelOrderWithExpiredStock reports cancelled == true only when
+// CancelPendingOrderForTenant returned a row.
+func cancelOrderWithExpiredStock(ctx context.Context, q sweepQueries, tenantID, orderID pgtype.UUID) (bool, error) {
 	pay, err := q.GetLatestPaymentByOrderForTenant(ctx, dbgen.GetLatestPaymentByOrderForTenantParams{TenantID: tenantID, OrderID: orderID})
 	switch {
 	case err == nil:
 		if pay.Status == dbgen.PaymentStatusPAID {
-			return nil
+			return false, nil
 		}
 	case errors.Is(err, pgx.ErrNoRows):
 		// No payment yet: proceed to cancel.
 	default:
-		return fmt.Errorf("lock latest payment: %w", err)
+		return false, fmt.Errorf("lock latest payment: %w", err)
 	}
 	if err := q.ExpirePendingPaymentsByOrder(ctx, dbgen.ExpirePendingPaymentsByOrderParams{TenantID: tenantID, OrderID: orderID}); err != nil {
-		return fmt.Errorf("expire pending payments: %w", err)
+		return false, fmt.Errorf("expire pending payments: %w", err)
 	}
 	if _, err := q.CancelPendingOrderForTenant(ctx, dbgen.CancelPendingOrderForTenantParams{
 		TenantID: tenantID, ID: orderID,
 	}); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			// Not cancellable (already CANCELLED, PAID, ...): skip.
-			return nil
+			return false, nil
 		}
-		return fmt.Errorf("cancel order: %w", err)
+		return false, fmt.Errorf("cancel order: %w", err)
 	}
-	return nil
+	return true, nil
 }
 
 func logWarn(logger *zerolog.Logger, err error, orderID pgtype.UUID, msg string) {
