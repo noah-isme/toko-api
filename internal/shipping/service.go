@@ -12,6 +12,7 @@ import (
 	"github.com/noah-isme/backend-toko/internal/common"
 	dbgen "github.com/noah-isme/backend-toko/internal/db/gen"
 	"github.com/noah-isme/backend-toko/internal/events"
+	"github.com/noah-isme/backend-toko/internal/tenant"
 )
 
 var (
@@ -50,10 +51,19 @@ func (s *Service) Create(ctx context.Context, orderID pgtype.UUID, courier, trac
 	if s.Q == nil {
 		return dbgen.Shipment{}, errors.New("shipment queries not configured")
 	}
-	// Ensure the order exists and is in a state that can transition to PACKED.
+	// Ensure the order exists, belongs to the caller's tenant and is in a state
+	// that can transition to PACKED. An order of another tenant (or a request
+	// without a tenant) is reported as missing so nothing is written for it.
+	tenantID, ok := tenantFromContext(ctx)
+	if !ok {
+		return dbgen.Shipment{}, pgx.ErrNoRows
+	}
 	order, err := s.Q.GetOrderByID(ctx, orderID)
 	if err != nil {
 		return dbgen.Shipment{}, err
+	}
+	if !order.TenantID.Valid || order.TenantID.Bytes != tenantID.Bytes {
+		return dbgen.Shipment{}, pgx.ErrNoRows
 	}
 	if order.Status != dbgen.OrderStatusPAID && order.Status != dbgen.OrderStatusPACKED {
 		return dbgen.Shipment{}, ErrOrderNotEligible
@@ -306,6 +316,18 @@ func notificationContent(status dbgen.ShipmentStatus) (string, string) {
 	default:
 		return "", ""
 	}
+}
+
+func tenantFromContext(ctx context.Context) (pgtype.UUID, bool) {
+	raw, ok := tenant.FromContext(ctx)
+	if !ok {
+		return pgtype.UUID{}, false
+	}
+	id, err := parseUUID(raw)
+	if err != nil {
+		return pgtype.UUID{}, false
+	}
+	return id, true
 }
 
 func optionalText(value string) pgtype.Text {

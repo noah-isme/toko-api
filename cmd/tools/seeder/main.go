@@ -1054,10 +1054,10 @@ func seedOrders(db *sql.DB, tenantID string, userIDs map[string]string, productI
 
 		// Insert Shipment
 		_, _ = db.Exec(`
-			INSERT INTO shipments (order_id, status, courier, tracking_number)
-			VALUES ($1, $2::shipment_status, $3, $4)
+			INSERT INTO shipments (order_id, tenant_id, status, courier, tracking_number)
+			VALUES ($1, $5, $2::shipment_status, $3, $4)
 			ON CONFLICT DO NOTHING;
-		`, orderID, o.ShipmentStatus, o.Courier, o.TrackingNo)
+		`, orderID, o.ShipmentStatus, o.Courier, o.TrackingNo, tenantID)
 	}
 }
 

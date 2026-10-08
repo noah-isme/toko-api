@@ -57,6 +57,7 @@ type Config struct {
 	ShippingTrackReplayTTL     time.Duration
 	ShippingProvider           string
 	ShippingCallbackBaseURL    string
+	ShippingWebhookSecret      string // X-Webhook-Secret for courier webhooks; unset = accepted only in development
 	NotifyOnShipped            bool
 	NotifyOnOutForDelivery     bool
 	NotifyOnDelivered          bool
@@ -198,6 +199,7 @@ func Load() (*Config, error) {
 		ShippingTrackReplayTTL:   time.Duration(parsePositiveInt(k.String("SHIPPING_TRACK_REPLAY_TTL_SEC"), 600)) * time.Second,
 		ShippingProvider:         strings.ToLower(valueOrDefault(k.String("SHIPPING_PROVIDER"), "rajaongkir")),
 		ShippingCallbackBaseURL:  strings.TrimSpace(k.String("SHIPPING_CALLBACK_BASE_URL")),
+		ShippingWebhookSecret:    strings.TrimSpace(k.String("SHIPPING_WEBHOOK_SECRET")),
 		NotifyOnShipped:          parseBoolWithDefault(k.String("NOTIFY_ON_SHIPPED"), true),
 		NotifyOnOutForDelivery:   parseBoolWithDefault(k.String("NOTIFY_ON_OUT_FOR_DELIVERY"), true),
 		NotifyOnDelivered:        parseBoolWithDefault(k.String("NOTIFY_ON_DELIVERED"), true),

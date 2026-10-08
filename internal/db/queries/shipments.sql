@@ -1,6 +1,10 @@
+-- The shipment inherits the order's tenant (shipments.tenant_id is NOT NULL).
+-- pgx.ErrNoRows means the order does not exist.
 -- name: CreateShipment :one
-INSERT INTO shipments (order_id, status, courier, tracking_number, history, last_status, last_event_at)
-VALUES ($1, 'PENDING', $2, $3, '[]'::jsonb, 'PENDING', now())
+INSERT INTO shipments (order_id, tenant_id, status, courier, tracking_number, history, last_status, last_event_at)
+SELECT o.id, o.tenant_id, 'PENDING', sqlc.narg(courier), sqlc.narg(tracking_number), '[]'::jsonb, 'PENDING', now()
+FROM orders o
+WHERE o.id = sqlc.arg(order_id)
 RETURNING id, order_id, status, courier, tracking_number, history, last_status, last_event_at;
 
 -- name: GetShipmentByOrder :one

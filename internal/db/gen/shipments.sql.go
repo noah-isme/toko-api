@@ -12,15 +12,17 @@ import (
 )
 
 const createShipment = `-- name: CreateShipment :one
-INSERT INTO shipments (order_id, status, courier, tracking_number, history, last_status, last_event_at)
-VALUES ($1, 'PENDING', $2, $3, '[]'::jsonb, 'PENDING', now())
+INSERT INTO shipments (order_id, tenant_id, status, courier, tracking_number, history, last_status, last_event_at)
+SELECT o.id, o.tenant_id, 'PENDING', $1, $2, '[]'::jsonb, 'PENDING', now()
+FROM orders o
+WHERE o.id = $3
 RETURNING id, order_id, status, courier, tracking_number, history, last_status, last_event_at
 `
 
 type CreateShipmentParams struct {
-	OrderID        pgtype.UUID `json:"order_id"`
 	Courier        pgtype.Text `json:"courier"`
 	TrackingNumber pgtype.Text `json:"tracking_number"`
+	OrderID        pgtype.UUID `json:"order_id"`
 }
 
 type CreateShipmentRow struct {
@@ -34,8 +36,10 @@ type CreateShipmentRow struct {
 	LastEventAt    pgtype.Timestamptz `json:"last_event_at"`
 }
 
+// The shipment inherits the order's tenant (shipments.tenant_id is NOT NULL).
+// pgx.ErrNoRows means the order does not exist.
 func (q *Queries) CreateShipment(ctx context.Context, arg CreateShipmentParams) (CreateShipmentRow, error) {
-	row := q.db.QueryRow(ctx, createShipment, arg.OrderID, arg.Courier, arg.TrackingNumber)
+	row := q.db.QueryRow(ctx, createShipment, arg.Courier, arg.TrackingNumber, arg.OrderID)
 	var i CreateShipmentRow
 	err := row.Scan(
 		&i.ID,

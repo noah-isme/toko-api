@@ -124,8 +124,8 @@ func TestOrdersTenantRepoDelegates(t *testing.T) {
 	if stub.listParams.TenantID.Bytes != expectedUUID {
 		t.Fatalf("tenant mismatch in orders list: %v", stub.listParams.TenantID)
 	}
-	if stub.listParams.Status != &status {
-		t.Fatalf("status pointer mismatch: %#v", stub.listParams.Status)
+	if want := (dbgen.NullOrderStatus{OrderStatus: dbgen.OrderStatusPAID, Valid: true}); stub.listParams.Status != want {
+		t.Fatalf("status filter = %#v, want %#v", stub.listParams.Status, want)
 	}
 	if stub.listParams.LimitValue != 25 || stub.listParams.OffsetValue != 10 {
 		t.Fatalf("unexpected pagination params: %+v", stub.listParams)

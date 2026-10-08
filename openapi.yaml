@@ -1438,7 +1438,7 @@ paths:
   /api/v1/admin/orders/{id}/shipment:
     post:
       summary: Create shipment for order
-      description: Registers courier and tracking data for an order.
+      description: Registers courier and tracking data for an order of the admin's tenant (another tenant's order is 404, nothing is written) and moves a PAID order to PACKED.
       security:
         - bearerAuth: []
       parameters:
@@ -1474,7 +1474,7 @@ paths:
         '403':
           description: Forbidden
         '404':
-          description: Order not found
+          description: Order not found (or it belongs to another tenant)
         '409':
           description: Conflict (invalid state or shipment already exists)
         '500':
@@ -1482,7 +1482,10 @@ paths:
   /api/v1/admin/orders/{id}/status:
     patch:
       summary: Update order status (admin restricted)
-      description: Advances the order status using state-machine validation.
+      description: |
+        Advances the order status using state-machine validation. The order must belong to the admin's tenant (another tenant's order is 404, nothing is written).
+        PENDING_PAYMENT -> CANCELLED also releases still-RESERVED inventory reservations (stock returned), releases flash-sale quota and expires PENDING payments in one transaction; if the order left PENDING_PAYMENT concurrently the response is 409 ORDER_STATUS_CHANGED and nothing is written.
+        PAID -> CANCELLED only changes the status (committed stock is not restocked; refund and restock are manual). Every cancellation emits order.canceled (source "admin") after commit.
       security:
         - bearerAuth: []
       parameters:
@@ -1509,9 +1512,9 @@ paths:
         '403':
           description: Forbidden
         '404':
-          description: Order not found
+          description: Order not found (or it belongs to another tenant)
         '409':
-          description: Invalid state transition
+          description: Invalid state transition (INVALID_STATE) or the order left PENDING_PAYMENT during cancellation (ORDER_STATUS_CHANGED)
         '500':
           description: Server error
   /api/v1/admin/vouchers:
@@ -2227,6 +2230,7 @@ paths:
       summary: Shipping webhook receiver (idempotent)
       description: |
         Courier callback that appends a shipment event and updates shipment status. Payload may be sent as JSON or query parameters. Idempotent via Redis replay protection.
+        Authenticated by the shared secret SHIPPING_WEBHOOK_SECRET in the X-Webhook-Secret header, checked before replay protection. When the secret is not configured, requests are accepted only with APP_ENV=development (logged as a warning) and rejected with 401 in every other environment.
       parameters:
         - name: courier
           in: path
@@ -2234,6 +2238,12 @@ paths:
           schema:
             type: string
           description: Courier identifier (e.g. jne, sicepat)
+        - name: X-Webhook-Secret
+          in: header
+          required: false
+          schema:
+            type: string
+          description: Shared courier secret (SHIPPING_WEBHOOK_SECRET). Required whenever the secret is configured, and outside development.
       requestBody:
         required: false
         content:
@@ -2245,6 +2255,8 @@ paths:
           description: Event recorded
         '400':
           description: Invalid request or unrecognised status
+        '401':
+          description: Missing or wrong X-Webhook-Secret (UNAUTHORIZED), or no secret configured outside development
         '404':
           description: Shipment not found
         '409':

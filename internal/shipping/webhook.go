@@ -2,6 +2,7 @@ package shipping
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
 	"github.com/redis/go-redis/v9"
+	"github.com/rs/zerolog"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -31,6 +33,14 @@ type Webhook struct {
 	Svc       *Service
 	Replay    replayStore
 	ReplayTTL time.Duration
+	// Secret is SHIPPING_WEBHOOK_SECRET. When set, every request must carry it
+	// in the X-Webhook-Secret header. When empty, requests are accepted only
+	// when AppEnv is "development" (with a warning per request) and rejected
+	// with 401 in every other environment.
+	Secret string
+	AppEnv string
+	// Logger is optional; nil disables the development warning.
+	Logger *zerolog.Logger
 }
 
 type webhookPayload struct {
@@ -50,6 +60,10 @@ func (h Webhook) Handle(w http.ResponseWriter, r *http.Request) {
 	}
 	if h.Replay == nil {
 		common.JSONError(w, http.StatusInternalServerError, "INTERNAL", "replay protection not configured", nil)
+		return
+	}
+	if !h.authenticate(r) {
+		common.JSONError(w, http.StatusUnauthorized, "UNAUTHORIZED", "invalid or missing webhook secret", nil)
 		return
 	}
 	ctx, span := otel.Tracer("shipping.Webhook").Start(r.Context(), "ShippingWebhook.Handle")
@@ -121,6 +135,27 @@ func (h Webhook) Handle(w http.ResponseWriter, r *http.Request) {
 	}
 	outcome = "success"
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// WebhookSecretHeader carries SHIPPING_WEBHOOK_SECRET on courier callbacks.
+const WebhookSecretHeader = "X-Webhook-Secret"
+
+// authenticate checks the shared courier secret before any replay or database
+// work. Without a configured secret only development accepts the request
+// (fail closed everywhere else).
+func (h Webhook) authenticate(r *http.Request) bool {
+	if h.Secret != "" {
+		got := r.Header.Get(WebhookSecretHeader)
+		return subtle.ConstantTimeCompare([]byte(got), []byte(h.Secret)) == 1
+	}
+	if !strings.EqualFold(strings.TrimSpace(h.AppEnv), "development") {
+		return false
+	}
+	if h.Logger != nil {
+		h.Logger.Warn().Str("courier", chi.URLParam(r, "courier")).
+			Msg("SHIPPING_WEBHOOK_SECRET is not set: accepting an unauthenticated courier webhook (development only)")
+	}
+	return true
 }
 
 func decodeWebhookPayload(body []byte, r *http.Request) (webhookPayload, error) {

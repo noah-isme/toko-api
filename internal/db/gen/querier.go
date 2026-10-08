@@ -89,6 +89,8 @@ type Querier interface {
 	CreateQuestion(ctx context.Context, arg CreateQuestionParams) (ProductQuestion, error)
 	CreateReview(ctx context.Context, arg CreateReviewParams) (Review, error)
 	CreateSession(ctx context.Context, arg CreateSessionParams) (Session, error)
+	// The shipment inherits the order's tenant (shipments.tenant_id is NOT NULL).
+	// pgx.ErrNoRows means the order does not exist.
 	CreateShipment(ctx context.Context, arg CreateShipmentParams) (CreateShipmentRow, error)
 	CreateUser(ctx context.Context, arg CreateUserParams) (CreateUserRow, error)
 	CreateVoucher(ctx context.Context, arg CreateVoucherParams) (Voucher, error)
@@ -246,6 +248,9 @@ type Querier interface {
 	UpdateCartVoucher(ctx context.Context, arg UpdateCartVoucherParams) error
 	UpdateLoyaltyProfilePoints(ctx context.Context, arg UpdateLoyaltyProfilePointsParams) (UpdateLoyaltyProfilePointsRow, error)
 	UpdateOrderStatus(ctx context.Context, arg UpdateOrderStatusParams) error
+	// pgx.ErrNoRows means the transition is not allowed. The ::order_status casts
+	// are required: without them Postgres infers the parameter as text from the IN
+	// lists and rejects the SET (SQLSTATE 42804).
 	UpdateOrderStatusIfAllowed(ctx context.Context, arg UpdateOrderStatusIfAllowedParams) (pgtype.UUID, error)
 	// Tenant-scoped variant of UpdateOrderStatusIfAllowed (same transition
 	// predicate). pgx.ErrNoRows means the transition is not allowed. The explicit

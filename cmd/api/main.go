@@ -74,6 +74,12 @@ func main() {
 	if strings.EqualFold(strings.TrimSpace(cfg.AppEnv), "development") && cfg.ShippingProvider == "rajaongkir-mock" {
 		logger.Warn().Msg("shipping provider is using deterministic mock rates in development")
 	}
+	if cfg.ShippingWebhookSecret == "" {
+		// Logged in development too: APP_ENV defaults to development, so a
+		// deploy that forgets APP_ENV would otherwise accept unauthenticated
+		// courier calls silently.
+		logger.Warn().Msg("SHIPPING_WEBHOOK_SECRET is not set: courier webhooks are rejected outside development")
+	}
 
 	metricsNamespace := envOrDefault("OBS_METRICS_NAMESPACE", "toko")
 	metricsEnabled := envBool("OBS_ENABLE_PROMETHEUS", true)
@@ -350,7 +356,7 @@ func main() {
 	}
 
 	orderHandler := &order.Handler{Q: queries}
-	orderAdmin := &order.AdminHandler{Q: queries}
+	orderAdmin := &order.AdminHandler{Q: queries, Pool: pool, Events: bus}
 	notifyAdmin := &notify.AdminHandler{Store: notifyStore, Disp: dispatcher}
 	queueAdmin := &queue.AdminHandler{
 		Store:             queue.NewStore(pool),
@@ -379,7 +385,14 @@ func main() {
 		Events:                 bus,
 	}
 	shipHandler := &shipping.Handler{Svc: shipSvc, Q: queries}
-	shipWebhook := shipping.Webhook{Svc: shipSvc, Replay: redisClient, ReplayTTL: cfg.ShippingTrackReplayTTL}
+	shipWebhook := shipping.Webhook{
+		Svc:       shipSvc,
+		Replay:    redisClient,
+		ReplayTTL: cfg.ShippingTrackReplayTTL,
+		Secret:    cfg.ShippingWebhookSecret,
+		AppEnv:    cfg.AppEnv,
+		Logger:    &logger,
+	}
 	switch cfg.ShippingProvider {
 	case "rajaongkir", "":
 		cartHandler.ShippingClient = shipping.RajaOngkirClient{APIKey: cfg.RajaOngkirAPIKey, BaseURL: cfg.RajaOngkirBaseURL}

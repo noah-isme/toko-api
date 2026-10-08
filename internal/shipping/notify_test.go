@@ -1,7 +1,6 @@
 package shipping_test
 
 import (
-	"context"
 	"testing"
 
 	"github.com/google/uuid"
@@ -14,7 +13,7 @@ import (
 func TestNotifyOnDelivered(t *testing.T) {
 	t.Parallel()
 
-	ctx := context.Background()
+	ctx := tenantCtx()
 	orderID := uuid.New()
 	userID := uuid.New()
 

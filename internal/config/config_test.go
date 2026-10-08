@@ -148,3 +148,19 @@ func TestDatabasePoolDefaultsAndWorkerOverrides(t *testing.T) {
 		t.Fatalf("WorkerDBMaxIdleConns = %d, want 2", cfg.WorkerDBMaxIdleConns)
 	}
 }
+
+func TestLoadReadsShippingWebhookSecret(t *testing.T) {
+	t.Setenv("APP_ENV", "development")
+	t.Setenv("DATABASE_URL", "postgres://user:pass@localhost:5432/toko")
+	t.Setenv("REDIS_URL", "redis://localhost:6379")
+	t.Setenv("JWT_SECRET", "development-secret")
+	t.Setenv("SHIPPING_WEBHOOK_SECRET", "  courier-secret  ")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.ShippingWebhookSecret != "courier-secret" {
+		t.Fatalf("ShippingWebhookSecret = %q, want courier-secret", cfg.ShippingWebhookSecret)
+	}
+}

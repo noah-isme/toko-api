@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 
 	dbgen "github.com/noah-isme/backend-toko/internal/db/gen"
@@ -14,7 +15,7 @@ import (
 func TestStatusTransitions(t *testing.T) {
 	t.Parallel()
 
-	ctx := context.Background()
+	ctx := tenantCtx()
 	orderID := uuid.New()
 	userID := uuid.New()
 
@@ -56,7 +57,7 @@ func TestStatusTransitions(t *testing.T) {
 func TestCreateRejectsInvalidStatus(t *testing.T) {
 	t.Parallel()
 
-	ctx := context.Background()
+	ctx := tenantCtx()
 	orderID := uuid.New()
 	queries := newMockQueries()
 	queries.addOrder(dbgen.Order{ID: toPGUUID(orderID), Status: dbgen.OrderStatusPENDINGPAYMENT}, "")
@@ -64,4 +65,23 @@ func TestCreateRejectsInvalidStatus(t *testing.T) {
 	svc := &shipping.Service{Q: queries}
 	_, err := svc.Create(ctx, toPGUUID(orderID), "jne", "TRACK123")
 	require.ErrorIs(t, err, shipping.ErrOrderNotEligible)
+}
+
+// An admin of another tenant must not see or touch the order: Create reports
+// it as missing (pgx.ErrNoRows -> 404) and writes nothing.
+func TestCreateRejectsOtherTenantsOrder(t *testing.T) {
+	t.Parallel()
+
+	orderID := uuid.New()
+	queries := newMockQueries()
+	queries.addOrder(dbgen.Order{ID: toPGUUID(orderID), TenantID: toPGUUID(uuid.New()), Status: dbgen.OrderStatusPAID}, "")
+
+	svc := &shipping.Service{Q: queries}
+	_, err := svc.Create(tenantCtx(), toPGUUID(orderID), "jne", "TRACK123")
+	require.ErrorIs(t, err, pgx.ErrNoRows)
+	require.Empty(t, queries.shipments)
+	require.Equal(t, dbgen.OrderStatusPAID, queries.orders[orderID.String()].Status)
+
+	_, err = svc.Create(context.Background(), toPGUUID(orderID), "jne", "TRACK123")
+	require.ErrorIs(t, err, pgx.ErrNoRows, "a request without tenant context must not reach any order")
 }

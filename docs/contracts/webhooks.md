@@ -59,9 +59,15 @@ Common error codes: `PAYMENT_NOT_CONFIGURED`, `PROVIDER_NOT_SUPPORTED`, `INVALID
 ```http
 POST /api/v1/webhooks/shipping/{courier}
 Content-Type: application/json
+X-Webhook-Secret: <SHIPPING_WEBHOOK_SECRET>
 ```
 
 The `{courier}` path parameter identifies the shipping provider (e.g. `jne`, `sicepat`). The payload can be sent as JSON or as query parameters; the handler accepts both and merges them.
+
+**Authentication:** the courier must send the shared secret configured in `SHIPPING_WEBHOOK_SECRET` in the `X-Webhook-Secret` header (compared in constant time). The check runs before replay protection and before any database work.
+
+- Secret configured, header missing or different: `401 UNAUTHORIZED`.
+- Secret not configured: the request is accepted only when `APP_ENV=development` (the API logs a warning for every such request); in every other environment it is rejected with `401 UNAUTHORIZED` (fail closed). The API also logs a startup warning whenever the secret is unset, because `APP_ENV` defaults to `development`.
 
 **Request body (JSON):**
 
@@ -115,4 +121,4 @@ On success the backend appends a shipment event and updates the shipment status.
 }
 ```
 
-Common error codes: `INTERNAL`, `BAD_REQUEST`, `REPLAY`, `NOT_FOUND`, `INVALID_STATE`, `INTERNAL`.
+Common error codes: `UNAUTHORIZED` (401, missing or wrong `X-Webhook-Secret`), `BAD_REQUEST`, `REPLAY`, `NOT_FOUND`, `INVALID_STATE`, `INTERNAL`.

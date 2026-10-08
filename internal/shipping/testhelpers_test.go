@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	dbgen "github.com/noah-isme/backend-toko/internal/db/gen"
+	"github.com/noah-isme/backend-toko/internal/tenant"
 )
 
 type mockQueries struct {
@@ -31,11 +32,22 @@ func newMockQueries() *mockQueries {
 	}
 }
 
+// testTenantID owns every mock order that does not set its own tenant;
+// tenantCtx returns a context carrying it, as the tenant middleware would.
+var testTenantID = uuid.MustParse("00000000-0000-4000-8000-000000000001")
+
+func tenantCtx() context.Context {
+	return tenant.WithTenant(context.Background(), testTenantID.String())
+}
+
 func (m *mockQueries) addOrder(order dbgen.Order, email string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	key := uuidFromPG(order.ID).String()
 	copyOrder := order
+	if !copyOrder.TenantID.Valid {
+		copyOrder.TenantID = toPGUUID(testTenantID)
+	}
 	m.orders[key] = &copyOrder
 	if email != "" {
 		m.users[uuidFromPG(order.UserID).String()] = dbgen.GetUserByIDRow{ID: order.UserID, Email: email}
@@ -82,6 +94,10 @@ func (m *mockQueries) CreateShipment(ctx context.Context, arg dbgen.CreateShipme
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	key := uuidFromPG(arg.OrderID).String()
+	// Mirrors the INSERT ... SELECT FROM orders: no order, no row.
+	if _, ok := m.orders[key]; !ok {
+		return dbgen.CreateShipmentRow{}, pgx.ErrNoRows
+	}
 	if _, exists := m.shipments[key]; exists {
 		return dbgen.CreateShipmentRow{}, errors.New("shipment exists")
 	}

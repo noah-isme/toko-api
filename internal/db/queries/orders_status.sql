@@ -1,17 +1,20 @@
 -- name: GetOrderStatus :one
 SELECT status FROM orders WHERE id = $1;
 
+-- pgx.ErrNoRows means the transition is not allowed. The ::order_status casts
+-- are required: without them Postgres infers the parameter as text from the IN
+-- lists and rejects the SET (SQLSTATE 42804).
 -- name: UpdateOrderStatusIfAllowed :one
 UPDATE orders
-SET status = $2,
+SET status = sqlc.arg(status)::order_status,
     updated_at = now()
-WHERE id = $1
+WHERE id = sqlc.arg(id)
   AND (
-        (status = 'PENDING_PAYMENT' AND $2 IN ('PAID', 'CANCELLED')) OR
-        (status = 'PAID' AND $2 IN ('PACKED', 'CANCELLED')) OR
-        (status = 'PACKED' AND $2 = 'SHIPPED') OR
-        (status = 'SHIPPED' AND $2 = 'OUT_FOR_DELIVERY') OR
-        (status = 'OUT_FOR_DELIVERY' AND $2 = 'DELIVERED')
+        (status = 'PENDING_PAYMENT' AND sqlc.arg(status)::order_status IN ('PAID', 'CANCELLED')) OR
+        (status = 'PAID' AND sqlc.arg(status)::order_status IN ('PACKED', 'CANCELLED')) OR
+        (status = 'PACKED' AND sqlc.arg(status)::order_status = 'SHIPPED') OR
+        (status = 'SHIPPED' AND sqlc.arg(status)::order_status = 'OUT_FOR_DELIVERY') OR
+        (status = 'OUT_FOR_DELIVERY' AND sqlc.arg(status)::order_status = 'DELIVERED')
       )
 RETURNING id;
 

@@ -410,9 +410,17 @@ Advances the order status using state-machine validation. The `{id}` path parame
 
 The backend rejects transitions to an equal or previous state in the status rank.
 
+The order must belong to the admin's tenant; an order of another tenant is reported as `404 NOT_FOUND` and nothing is written.
+
+**Cancellation:**
+
+- `PENDING_PAYMENT` → `CANCELLED` runs in one transaction: still-`RESERVED` inventory reservations become `RELEASED` and their stock is returned, the flash-sale quota is released, `PENDING` payments become `EXPIRED`, and the order is cancelled. If the order left `PENDING_PAYMENT` concurrently (for example a payment settled), nothing is written and the response is `409 ORDER_STATUS_CHANGED`.
+- `PAID` → `CANCELLED` only changes the order status. Committed stock is not restocked and no refund is issued: refund and restock are manual.
+- Both emit the `order.canceled` event after the change is committed, with payload `{orderId, status: "CANCELLED", userId?, email?, source: "admin"}`.
+
 **Response:** `204 No Content`
 
-Common error codes: `UNAUTHORIZED`, `FORBIDDEN`, `BAD_REQUEST`, `NOT_FOUND`, `INVALID_STATE` (transition not allowed), `INTERNAL`.
+Common error codes: `UNAUTHORIZED`, `FORBIDDEN`, `BAD_REQUEST`, `NOT_FOUND` (unknown order or another tenant's order), `INVALID_STATE` (transition not allowed), `ORDER_STATUS_CHANGED` (409, the order left `PENDING_PAYMENT` during cancellation), `INTERNAL`.
 
 ---
 
@@ -424,7 +432,7 @@ Content-Type: application/json
 Authorization: Bearer <admin_token>
 ```
 
-Registers courier and tracking data for an order. The `{id}` path parameter is the order UUID.
+Registers courier and tracking data for an order. The `{id}` path parameter is the order UUID. The order must belong to the admin's tenant (another tenant's order is `404 NOT_FOUND`, nothing is written) and be `PAID` or `PACKED`; creating the shipment moves a `PAID` order to `PACKED`.
 
 **Request:**
 
