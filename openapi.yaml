@@ -1331,6 +1331,12 @@ paths:
       responses:
         '409':
           $ref: '#/components/responses/IdempotentReplay'
+        '400':
+          description: Unknown code (`VOUCHER_INVALID`), or other invalid input such as an expired, exhausted or inapplicable voucher (`BAD_REQUEST`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
   /api/v1/carts/{id}/voucher:
     delete:
       parameters:

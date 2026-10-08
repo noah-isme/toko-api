@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/google/uuid"
@@ -11,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/noah-isme/backend-toko/internal/common"
 	dbgen "github.com/noah-isme/backend-toko/internal/db/gen"
 	"github.com/noah-isme/backend-toko/internal/tenant"
 )
@@ -551,6 +553,9 @@ func (s *Service) evaluateVoucher(ctx context.Context, cart dbgen.Cart, code str
 	}
 	voucher, err := s.Q.GetVoucherByCode(ctx, code)
 	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return 0, dbgen.Voucher{}, common.NewAppError("VOUCHER_INVALID", "voucher tidak ditemukan", http.StatusBadRequest, nil)
+		}
 		return 0, dbgen.Voucher{}, err
 	}
 	now := s.now()

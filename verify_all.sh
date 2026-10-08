@@ -159,6 +159,17 @@ V_RES=$(curl -s -w "\n%{http_code}" -X POST "$BASE_URL/carts/$CART_ID/apply-vouc
 V_CODE=$(echo "$V_RES" | tail -n1)
 check "Apply Voucher" 200 $V_CODE
 
+echo -n "  apply_unknown_voucher (expects 400 VOUCHER_INVALID)... "
+UV_RES=$(curl -s -w "\n%{http_code}" -X POST "$BASE_URL/carts/$CART_ID/apply-voucher" "${CSRF[@]}" \
+  -H "Content-Type: application/json" -d '{"code":"NO_SUCH_VOUCHER_CODE"}')
+UV_BODY=$(echo "$UV_RES" | head -n1)
+UV_CODE=$(echo "$UV_RES" | tail -n1)
+UV_ERR=$(echo "$UV_BODY" | jq -r '.error.code // empty')
+if [ "$UV_CODE" -ne 400 ] || [ "$UV_ERR" != "VOUCHER_INVALID" ]; then
+  echo "FAIL (expected 400 VOUCHER_INVALID, got $UV_CODE $UV_ERR): $UV_BODY"; exit 1
+fi
+echo "PASS"
+
 echo -n "  Remove Voucher... "
 RV_RES=$(curl -s -w "\n%{http_code}" -X DELETE "$BASE_URL/carts/$CART_ID/voucher" "${CSRF[@]}")
 RV_CODE=$(echo "$RV_RES" | tail -n1)

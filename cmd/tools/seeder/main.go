@@ -567,32 +567,40 @@ func seedAddresses(db *sql.DB, userIDs map[string]string) {
 func seedVouchers(db *sql.DB, tenantID string) {
 	fmt.Println("Seeding Vouchers...")
 
+	i32 := func(v int32) *int32 { return &v }
 	vouchers := []struct {
 		Code       string
 		Value      int64
 		Kind       string
+		PercentBps *int32
 		MinSpend   int64
 		UsageLimit int
+		UsedCount  int
 	}{
-		{"WELCOME50K", 50000, "fixed_amount", 100000, 1000},
-		{"GRATISONGKIR", 20000, "fixed_amount", 50000, 5000},
-		{"DISKON100K", 100000, "fixed_amount", 500000, 500},
-		{"GAJIAN20", 20000, "fixed_amount", 150000, 2000},
-		{"MEGASALE", 250000, "fixed_amount", 1000000, 100},
+		{"WELCOME50K", 50000, "fixed_amount", nil, 100000, 1000, 42},
+		{"GRATISONGKIR", 20000, "fixed_amount", nil, 50000, 5000, 42},
+		{"DISKON100K", 100000, "fixed_amount", nil, 500000, 500, 42},
+		{"GAJIAN20", 20000, "fixed_amount", nil, 150000, 2000, 42},
+		{"MEGASALE", 250000, "fixed_amount", nil, 1000000, 100, 42},
+		{"DISC10", 0, "percent", i32(1000), 50000, 1000, 0},
+		{"DISC20", 0, "percent", i32(2000), 100000, 1000, 0},
+		{"FREE50K", 50000, "fixed_amount", nil, 200000, 1000, 0},
 	}
 
 	for _, v := range vouchers {
 		_, err := db.Exec(`
-			INSERT INTO vouchers (code, value, kind, min_spend, usage_limit, used_count, tenant_id, valid_from, valid_to, created_at, updated_at)
-			VALUES ($1, $2, $3, $4, $5, 42, $6, NOW() - INTERVAL '10 days', NOW() + INTERVAL '180 days', NOW() - INTERVAL '10 days', NOW())
+			INSERT INTO vouchers (code, value, kind, percent_bps, min_spend, usage_limit, used_count, tenant_id, valid_from, valid_to, created_at, updated_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW() - INTERVAL '10 days', NOW() + INTERVAL '180 days', NOW() - INTERVAL '10 days', NOW())
 			ON CONFLICT (code) DO UPDATE SET
+				kind = EXCLUDED.kind,
+				percent_bps = EXCLUDED.percent_bps,
 				value = EXCLUDED.value,
 				min_spend = EXCLUDED.min_spend,
 				usage_limit = EXCLUDED.usage_limit,
 				valid_to = EXCLUDED.valid_to;
-		`, v.Code, v.Value, v.Kind, v.MinSpend, v.UsageLimit, tenantID)
+		`, v.Code, v.Value, v.Kind, v.PercentBps, v.MinSpend, v.UsageLimit, v.UsedCount, tenantID)
 		if err != nil {
-			log.Printf("Failed to seed voucher %s: %v", v.Code, err)
+			log.Fatalf("Failed to seed voucher %s: %v", v.Code, err)
 		}
 	}
 }

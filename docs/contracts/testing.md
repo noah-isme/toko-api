@@ -27,6 +27,6 @@ Expiry: 12/25
 
 ```
 DISC10 - 10% discount, min spend 50k
-DISC20 - 20% discount, min spend 100k, max 50k
+DISC20 - 20% discount, min spend 100k (percent vouchers have no cap)
 FREE50K - 50k fixed discount, min spend 200k
 ```
