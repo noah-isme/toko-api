@@ -32,6 +32,26 @@ WHERE order_id = $1
 ORDER BY created_at DESC
 LIMIT 1;
 
+-- Tenant-scoped, locking variant of GetLatestPaymentByOrder. Taken after the
+-- order's reservations and before the order row (global lock order).
+-- name: GetLatestPaymentByOrderForTenant :one
+SELECT id, order_id, provider, status, provider_payload, created_at, updated_at, channel, intent_token, redirect_url, amount,
+       expires_at, tenant_id
+FROM payments
+WHERE tenant_id = sqlc.arg(tenant_id)
+  AND order_id = sqlc.arg(order_id)
+ORDER BY created_at DESC
+LIMIT 1
+FOR UPDATE;
+
+-- name: ExpirePendingPaymentsByOrder :exec
+UPDATE payments
+SET status = 'EXPIRED',
+    updated_at = now()
+WHERE tenant_id = sqlc.arg(tenant_id)
+  AND order_id = sqlc.arg(order_id)
+  AND status = 'PENDING';
+
 -- name: InsertPaymentEvent :exec
 INSERT INTO payment_events (payment_id, status, payload)
 VALUES ($1, $2, $3);

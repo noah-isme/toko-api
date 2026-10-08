@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/rs/zerolog"
 
 	"github.com/noah-isme/backend-toko/internal/cart"
 	dbgen "github.com/noah-isme/backend-toko/internal/db/gen"
@@ -104,6 +105,34 @@ type Service struct {
 	Currency                string
 	Events                  *events.Bus
 	InventoryReservationTTL time.Duration
+	// Logger is optional; nil disables checkout warnings.
+	Logger *zerolog.Logger
+}
+
+// intentCreator is the slice of *payment.Service that checkout needs.
+type intentCreator interface {
+	CreateIntent(ctx context.Context, orderID string, amount int64, channel, cbBase string) (dbgen.Payment, error)
+}
+
+// attachPaymentIntent asks the provider for a payment intent and copies its
+// redirect URL and expiry into out. A provider error is logged, not returned:
+// the order stays pending_payment with an empty paymentUrl and a nil
+// paymentExpiry, and the customer can retry via POST /payments/intent.
+func attachPaymentIntent(ctx context.Context, creator intentCreator, logger *zerolog.Logger, out *Output, amount int64, method string) {
+	pay, err := creator.CreateIntent(ctx, out.OrderID, amount, method, "")
+	if err != nil {
+		if logger != nil {
+			logger.Warn().Err(err).Str("orderId", out.OrderID).Msg("checkout: payment intent not created; customer can retry via POST /payments/intent")
+		}
+		return
+	}
+	if pay.RedirectUrl.Valid {
+		out.PaymentURL = pay.RedirectUrl.String
+	}
+	if pay.ExpiresAt.Valid {
+		t := pay.ExpiresAt.Time
+		out.PaymentExpiry = &t
+	}
 }
 
 func (s *Service) Create(ctx context.Context, userID *string, in Input) (Output, error) {
@@ -177,21 +206,11 @@ func (s *Service) Create(ctx context.Context, userID *string, in Input) (Output,
 		_ = tx.Rollback(ctx)
 	}()
 	qtx := s.Q.WithTx(tx)
-	if expired, expiryErr := qtx.ListExpiredInventoryReservationsForTenant(ctx, tID); expiryErr == nil {
-		for _, reservation := range expired {
-			if _, transitionErr := qtx.TransitionInventoryReservation(ctx, dbgen.TransitionInventoryReservationParams{
-				ID: reservation.ID, FromStatus: dbgen.InventoryReservationStatusRESERVED, ToStatus: dbgen.InventoryReservationStatusEXPIRED,
-			}); transitionErr == nil {
-				if releaseErr := qtx.ReleaseVariantStock(ctx, dbgen.ReleaseVariantStockParams{ID: reservation.VariantID, Qty: reservation.Qty}); releaseErr != nil {
-					return Output{}, releaseErr
-				}
-				if releaseErr := qtx.ReleaseFlashSaleReservations(ctx, reservation.OrderID); releaseErr != nil {
-					return Output{}, releaseErr
-				}
-			}
-		}
-	} else {
-		return Output{}, expiryErr
+	// Expire lapsed reservations and cancel their unpaid orders first. Only a
+	// failure to list them aborts this checkout; per-order failures are
+	// isolated in savepoints and logged.
+	if err := sweepExpiredReservations(ctx, newTxSweepQueries(s.Q, tx), s.Logger, tID); err != nil {
+		return Output{}, err
 	}
 
 	cartRow, err := qtx.GetCartByID(ctx, dbgen.GetCartByIDParams{ID: cID, TenantID: tID})
@@ -312,32 +331,13 @@ func (s *Service) Create(ctx context.Context, userID *string, in Input) (Output,
 		CreatedAt:     order.CreatedAt.Time,
 	}
 
+	// A provider failure leaves the order PENDING_PAYMENT with an empty
+	// paymentUrl, per docs/contracts/checkout.md: the customer retries via
+	// POST /payments/intent. The reserved stock is not stranded: reservations
+	// carry a TTL and expired ones are released by the sweep at the top of
+	// Create.
 	if s.PaymentSvc != nil {
-		pay, perr := s.PaymentSvc.CreateIntent(ctx, out.OrderID, int64(summary.Total), in.PaymentMethod, "")
-		if perr != nil {
-			// A provider outage must not strand the reserved stock. Release the
-			// reservation only when it is still RESERVED, making this cleanup
-			// safe to retry.
-			if reservations, listErr := s.Q.ListInventoryReservationsByOrder(ctx, order.ID); listErr == nil {
-				for _, reservation := range reservations {
-					if _, transitionErr := s.Q.TransitionInventoryReservation(ctx, dbgen.TransitionInventoryReservationParams{
-						ID: reservation.ID, FromStatus: dbgen.InventoryReservationStatusRESERVED, ToStatus: dbgen.InventoryReservationStatusRELEASED,
-					}); transitionErr == nil {
-						_ = s.Q.ReleaseVariantStock(ctx, dbgen.ReleaseVariantStockParams{ID: reservation.VariantID, Qty: reservation.Qty})
-					}
-				}
-			}
-			_ = s.Q.ReleaseFlashSaleReservations(ctx, order.ID)
-			_ = s.Q.UpdateOrderStatus(ctx, dbgen.UpdateOrderStatusParams{ID: order.ID, Status: dbgen.OrderStatusCANCELLED})
-			return Output{}, fmt.Errorf("create payment intent: %w", perr)
-		}
-		if pay.RedirectUrl.Valid {
-			out.PaymentURL = pay.RedirectUrl.String
-		}
-		if pay.ExpiresAt.Valid {
-			t := pay.ExpiresAt.Time
-			out.PaymentExpiry = &t
-		}
+		attachPaymentIntent(ctx, s.PaymentSvc, s.Logger, &out, int64(summary.Total), in.PaymentMethod)
 	}
 
 	if s.Events != nil {

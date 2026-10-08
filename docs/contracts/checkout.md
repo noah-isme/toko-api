@@ -85,7 +85,7 @@ On successful checkout, the backend automatically creates a payment intent via t
 - `paymentUrl` — the provider's redirect URL for the customer to complete payment
 - `paymentExpiry` — when the intent expires (default 15 minutes)
 
-If no payment provider is configured or intent creation fails, the order is still created with status `pending_payment`. In this case `paymentUrl` is an empty string and `paymentExpiry` is `null`. The customer can retry payment via `POST /api/v1/payments/intent`.
+If no payment provider is configured or intent creation fails, the order is still created with status `pending_payment`. In this case `paymentUrl` is an empty string and `paymentExpiry` is `null`. The provider error is logged server-side (`checkout: payment intent not created`) and the response is still `201 Created`; the stock reservation is kept. The customer can retry payment via `POST /api/v1/payments/intent` while the reservation is live. Once the reservation has expired (default 15 minutes, `PAYMENT_INTENT_EXPIRES_MIN`), that call returns `409 RESERVATION_EXPIRED`, releases the stock and cancels the order, so the customer must order again.
 
 ### Order Status Flow
 ```

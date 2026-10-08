@@ -3,8 +3,8 @@ package payment
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
 	"crypto/sha512"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -42,11 +42,14 @@ func (m Midtrans) CreateIntent(ctx context.Context, req IntentRequest) (IntentRe
 	if strings.TrimSpace(m.ServerKey) == "" {
 		return IntentResponse{}, errors.New("midtrans server key is required")
 	}
+	now := time.Now()
 	payload := map[string]any{
 		"transaction_details": map[string]any{
 			"order_id":     req.OrderID,
 			"gross_amount": req.Amount,
 		},
+		// Snap must not accept a payment after the stock reservation lapses.
+		"expiry": midtransExpiry(now, req.ExpiresAtSec),
 	}
 	customer := map[string]string{}
 	if req.CustomerName != "" {
@@ -98,8 +101,26 @@ func (m Midtrans) CreateIntent(ctx context.Context, req IntentRequest) (IntentRe
 	if result.Token == "" || result.RedirectURL == "" {
 		return IntentResponse{}, errors.New("midtrans response missing token or redirect_url")
 	}
-	expiresAt := time.Now().Add(time.Duration(req.ExpiresAtSec) * time.Second)
+	expiresAt := now.Add(time.Duration(req.ExpiresAtSec) * time.Second)
 	return IntentResponse{Provider: "midtrans", Token: result.Token, RedirectURL: result.RedirectURL, ExpiresAt: expiresAt.Unix()}, nil
+}
+
+// midtransExpiryTimeLayout is Snap's expiry start_time format ("yyyy-MM-dd HH:mm:ss Z", e.g. "2026-10-07 14:05:00 +0700").
+const midtransExpiryTimeLayout = "2006-01-02 15:04:05 -0700"
+
+// midtransExpiry builds Snap's expiry object (midtrans-go snap.ExpiryDetails
+// shape): the intent opens at start and lasts expiresAtSec rounded down to
+// whole minutes, minimum one minute.
+func midtransExpiry(start time.Time, expiresAtSec int) map[string]any {
+	minutes := expiresAtSec / 60
+	if minutes < 1 {
+		minutes = 1
+	}
+	return map[string]any{
+		"start_time": start.Format(midtransExpiryTimeLayout),
+		"unit":       "minute",
+		"duration":   minutes,
+	}
 }
 
 func (m Midtrans) stubIntent(req IntentRequest) IntentResponse {
@@ -208,7 +229,7 @@ func (m Midtrans) VerifyWebhook(_ *http.Request, body []byte) (WebhookVerifyResu
 
 	expected := m.computeSignature(payload.OrderID, payload.StatusCode, payload.GrossAmount)
 	provided := strings.TrimSpace(payload.SignatureKey)
-	if expected == "" || provided == "" || !hmac.Equal([]byte(expected), []byte(provided)) {
+	if expected == "" || provided == "" || subtle.ConstantTimeCompare([]byte(expected), []byte(provided)) != 1 {
 		return WebhookVerifyResult{Valid: false, Err: errors.New("invalid signature")}, nil
 	}
 
@@ -233,12 +254,9 @@ func (m Midtrans) computeSignature(orderID, statusCode, grossAmount string) stri
 	if key == "" {
 		return ""
 	}
-	mac := hmac.New(sha512.New, []byte(key))
-	mac.Write([]byte(orderID))
-	mac.Write([]byte(statusCode))
-	mac.Write([]byte(grossAmount))
-	mac.Write([]byte(key))
-	return hex.EncodeToString(mac.Sum(nil))
+	// Midtrans signature_key is plain SHA512(order_id+status_code+gross_amount+ServerKey), not an HMAC.
+	sum := sha512.Sum512([]byte(orderID + statusCode + grossAmount + key))
+	return hex.EncodeToString(sum[:])
 }
 
 func parseMidtransAmount(value string) (int64, error) {

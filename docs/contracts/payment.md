@@ -49,7 +49,16 @@ Authorization: Bearer <token>
 }
 ```
 
-Common error codes: `UNAUTHORIZED`, `BAD_REQUEST`, `NOT_FOUND`, `INTENT_FAILED`.
+Common error codes: `UNAUTHORIZED`, `BAD_REQUEST`, `NOT_FOUND`, `INTENT_FAILED`, `RESERVATION_EXPIRED`, `ORDER_NOT_PAYABLE`.
+
+Before creating or reusing an intent the backend checks that the order can still take a payment. Two conflicts are returned as `409 Conflict` (same `error` envelope):
+
+| HTTP | Code | Meaning |
+|------|------|---------|
+| 409 | `RESERVATION_EXPIRED` | The order's stock reservation has expired. The stock is released, pending payments are marked `EXPIRED` and the order is cancelled; the customer must order again. |
+| 409 | `ORDER_NOT_PAYABLE` | The order is not `pending_payment` (for example already paid or cancelled), or all its reservations are already committed. No changes are made. |
+
+The provider intent's expiry is capped at the remaining life of the order's live stock reservation (minimum 1 minute), so a customer cannot pay after the stock has been released. For Midtrans the cap is sent to Snap as an `expiry` object (`unit: minute`).
 
 ---
 
@@ -73,7 +82,8 @@ Authorization: Bearer <token>
 **Status values:**
 
 - `PENDING` — no successful payment yet
-- `PAID` — payment settled
+- `PAID` — payment settled and the order is `paid` (or later in fulfilment)
+- `REFUND_PENDING` — the provider reported the payment as paid, but the order could not be settled (for example it was already cancelled, or its stock reservation was gone). The money was received and must be refunded manually; see `payment.refund_needed` in [webhooks](webhooks.md)
 - `FAILED` — payment failed or order was cancelled
 - `EXPIRED` — payment intent expired
 - `REFUNDED` — payment refunded

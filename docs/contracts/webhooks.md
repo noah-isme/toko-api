@@ -11,26 +11,33 @@ Webhooks are public endpoints invoked by external payment gateways and shipping 
 ```http
 POST /api/v1/webhooks/payment/{provider}
 Content-Type: application/json
-X-Signature: <provider-signature>
 ```
 
-The `{provider}` path parameter is the configured payment provider key (e.g. `midtrans`, `xendit`). The request body and signature header are provider-specific.
+The `{provider}` path parameter is the payment provider key (`midtrans`, `xendit`, or `stub`). The request body and authentication are provider-specific. The route is exempt from bearer auth and CSRF.
 
-**Example (Midtrans):**
+**Midtrans** does not send a signature header; the signature is the `signature_key` field of the body. The required body fields are `order_id`, `status_code`, `gross_amount`, `signature_key` and `transaction_status`:
 
 ```json
 {
   "transaction_id": "xxx",
-  "order_id": "ORD-20251207-001",
+  "order_id": "order-uuid",
   "payment_type": "bank_transfer",
   "transaction_status": "settlement",
-  "gross_amount": "21135000"
+  "status_code": "200",
+  "gross_amount": "21135000.00",
+  "signature_key": "<128 lowercase hex chars>"
 }
 ```
 
-**Response:** `200 OK`
+`signature_key = SHA512(order_id + status_code + gross_amount + ServerKey)`, a plain SHA-512 digest (not an HMAC) over the concatenated strings exactly as they appear in the body, encoded as lowercase hex. A mismatch returns `401 INVALID_SIGNATURE`.
 
-On success the backend updates the order payment status and may trigger voucher settlement. The response body is empty.
+**Xendit** authenticates with the `x-callback-token` header (compared with `XENDIT_CALLBACK_TOKEN`, falling back to `XENDIT_SECRET_KEY`).
+
+**Response:** `204 No Content`
+
+On success the backend updates the payment status and settles the order inside one transaction, and may trigger voucher settlement. The response body is empty. A duplicate delivery of the same body is answered `409 REPLAY` while its replay key is kept (the key is kept after a `204` and released after any error, so a provider retry of a failed delivery is processed).
+
+**Payment received for an order that cannot be settled.** When a `PAID` notification arrives and the order cannot move to `paid` (for example it was cancelled, or none of its stock reservations can be committed), the backend keeps the payment as `PAID` because the money arrived, but leaves the order as it is: no stock or voucher settlement and no `order.paid` event. It logs a warning (`payment received for non-payable order: refund needed`) and emits the `payment.refund_needed` event with payload `orderId`, `paymentId`, `amount`, `orderStatus` and `reason`. The response is still `204 No Content`. `GET /payments/{orderId}/status` then reports `REFUND_PENDING` and operations must refund the payment manually. A duplicate `PAID` delivery settles nothing and emits nothing.
 
 **Common Error Response:**
 
@@ -43,7 +50,7 @@ On success the backend updates the order payment status and may trigger voucher 
 }
 ```
 
-Common error codes: `PAYMENT_NOT_CONFIGURED`, `PROVIDER_NOT_SUPPORTED`, `INVALID_BODY`, `INVALID_SIGNATURE`, `REPLAY`, `INVALID_ORDER_ID`, `AMOUNT_MISMATCH`, `PAYMENT_NOT_FOUND`, `PAYMENT_UPDATE_ERROR`, `INTERNAL`.
+Common error codes: `PAYMENT_NOT_CONFIGURED`, `PROVIDER_NOT_SUPPORTED`, `INVALID_BODY`, `WEBHOOK_INVALID`, `INVALID_SIGNATURE`, `REPLAY`, `INVALID_ORDER_ID`, `AMOUNT_MISMATCH`, `PAYMENT_NOT_FOUND`, `PAYMENT_UPDATE_ERROR`, `TX_ERROR`, `TX_COMMIT_ERROR`, `SETTLEMENT_FAILED` (plus other settlement errors with a `*_ERROR` / `*_FAILED` code).
 
 ---
 

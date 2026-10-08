@@ -1,6 +1,14 @@
 #!/bin/bash
 set -e
-BASE_URL="http://localhost:8080/api/v1"
+BASE_URL="${BASE_URL:-http://localhost:8080/api/v1}"
+# Health probes live outside /api/v1 on the same host.
+HEALTH_URL="${BASE_URL%/api/v1}"
+# Voucher used by the cart steps; must exist in the target database.
+# Set VOUCHER_CODE="" to skip the voucher steps on an unseeded database.
+VOUCHER_CODE="${VOUCHER_CODE-DISC20}"
+# Double-submit CSRF pair for unauthenticated mutating calls (bearer calls are
+# exempt, see internal/security/csrf.go). Any matching header/cookie value works.
+CSRF=(-H "X-CSRF-Token: verify-csrf" -H "Cookie: X-CSRF-Token=verify-csrf")
 EMAIL="verify_$(date +%s)@test.com"
 PASSWORD="Password123!"
 
@@ -25,14 +33,14 @@ echo ""
 # =====================
 echo ">>> 1. AUTHENTICATION"
 echo -n "  Register... "
-REG_RES=$(curl -s -w "\n%{http_code}" -X POST $BASE_URL/auth/register \
+REG_RES=$(curl -s -w "\n%{http_code}" -X POST $BASE_URL/auth/register "${CSRF[@]}" \
   -H "Content-Type: application/json" \
   -d "{\"name\": \"Verify User\", \"email\": \"$EMAIL\", \"password\": \"$PASSWORD\"}")
 REG_CODE=$(echo "$REG_RES" | tail -n1)
 check "Register" 201 $REG_CODE
 
 echo -n "  Login... "
-LOGIN_RES=$(curl -s -w "\n%{http_code}" -X POST $BASE_URL/auth/login \
+LOGIN_RES=$(curl -s -w "\n%{http_code}" -X POST $BASE_URL/auth/login "${CSRF[@]}" \
   -H "Content-Type: application/json" \
   -d "{\"email\": \"$EMAIL\", \"password\": \"$PASSWORD\"}")
 LOGIN_BODY=$(echo "$LOGIN_RES" | head -n1)
@@ -46,7 +54,7 @@ ME_CODE=$(echo "$ME_RES" | tail -n1)
 check "Get Me" 200 $ME_CODE
 
 echo -n "  Refresh Token... "
-REFRESH_RES=$(curl -s -w "\n%{http_code}" --max-time 5 -X POST $BASE_URL/auth/refresh)
+REFRESH_RES=$(curl -s -w "\n%{http_code}" --max-time 5 -X POST $BASE_URL/auth/refresh "${CSRF[@]}")
 REFRESH_CODE=$(echo "$REFRESH_RES" | tail -n1)
 # Refresh requires cookie, so 401 is expected without it. Just verify endpoint exists.
 if [ "$REFRESH_CODE" -eq 200 ] || [ "$REFRESH_CODE" -eq 401 ]; then echo "PASS (endpoint exists)"; else echo "FAIL ($REFRESH_CODE)"; exit 1; fi
@@ -119,7 +127,7 @@ check "Update Address" 200 $UPDATE_ADDR_CODE
 echo ""
 echo ">>> 4. CART & VOUCHER"
 echo -n "  Create Cart... "
-CART_RES=$(curl -s -w "\n%{http_code}" -X POST $BASE_URL/carts -H "Content-Type: application/json" -d '{}')
+CART_RES=$(curl -s -w "\n%{http_code}" -X POST $BASE_URL/carts "${CSRF[@]}" -H "Content-Type: application/json" -d '{}')
 CART_BODY=$(echo "$CART_RES" | head -n1)
 CART_CODE=$(echo "$CART_RES" | tail -n1)
 check "Create Cart" 201 $CART_CODE
@@ -127,7 +135,7 @@ CART_ID=$(echo $CART_BODY | jq -r '.data.cartId')
 
 echo -n "  Add Item... "
 if [ -z "$VARIANT_ID" ]; then PAYLOAD="{\"productId\": \"$PROD_ID\", \"qty\": 2}"; else PAYLOAD="{\"productId\": \"$PROD_ID\", \"variantId\": \"$VARIANT_ID\", \"qty\": 2}"; fi
-ADD_RES=$(curl -s -w "\n%{http_code}" -X POST "$BASE_URL/carts/$CART_ID/items" -H "Content-Type: application/json" -d "$PAYLOAD")
+ADD_RES=$(curl -s -w "\n%{http_code}" -X POST "$BASE_URL/carts/$CART_ID/items" "${CSRF[@]}" -H "Content-Type: application/json" -d "$PAYLOAD")
 ADD_CODE=$(echo "$ADD_RES" | tail -n1)
 check "Add Item" 200 $ADD_CODE
 
@@ -139,30 +147,34 @@ check "Get Cart" 200 $GET_CART_CODE
 ITEM_ID=$(echo "$GET_CART_RES" | head -n1 | jq -r '.data.items[0].id')
 
 echo -n "  Update Item Qty... "
-UPDATE_QTY_RES=$(curl -s -w "\n%{http_code}" -X PATCH "$BASE_URL/carts/$CART_ID/items/$ITEM_ID" \
+UPDATE_QTY_RES=$(curl -s -w "\n%{http_code}" -X PATCH "$BASE_URL/carts/$CART_ID/items/$ITEM_ID" "${CSRF[@]}" \
   -H "Content-Type: application/json" -d '{"qty": 1}')
 UPDATE_QTY_CODE=$(echo "$UPDATE_QTY_RES" | tail -n1)
 check "Update Qty" 200 $UPDATE_QTY_CODE
 
-echo -n "  Apply Voucher (DISC20)... "
-V_RES=$(curl -s -w "\n%{http_code}" -X POST "$BASE_URL/carts/$CART_ID/apply-voucher" \
-  -H "Content-Type: application/json" -d '{"code":"DISC20"}')
+if [ -n "$VOUCHER_CODE" ]; then
+echo -n "  Apply Voucher ($VOUCHER_CODE)... "
+V_RES=$(curl -s -w "\n%{http_code}" -X POST "$BASE_URL/carts/$CART_ID/apply-voucher" "${CSRF[@]}" \
+  -H "Content-Type: application/json" -d "{\"code\":\"$VOUCHER_CODE\"}")
 V_CODE=$(echo "$V_RES" | tail -n1)
 check "Apply Voucher" 200 $V_CODE
 
 echo -n "  Remove Voucher... "
-RV_RES=$(curl -s -w "\n%{http_code}" -X DELETE "$BASE_URL/carts/$CART_ID/voucher")
+RV_RES=$(curl -s -w "\n%{http_code}" -X DELETE "$BASE_URL/carts/$CART_ID/voucher" "${CSRF[@]}")
 RV_CODE=$(echo "$RV_RES" | tail -n1)
 check "Remove Voucher" 200 $RV_CODE
+else
+echo "  Apply/Remove Voucher... SKIP (VOUCHER_CODE is empty)"
+fi
 
 echo -n "  Shipping Quote... "
-SHIP_RES=$(curl -s -w "\n%{http_code}" -X POST "$BASE_URL/carts/$CART_ID/quote/shipping" \
+SHIP_RES=$(curl -s -w "\n%{http_code}" -X POST "$BASE_URL/carts/$CART_ID/quote/shipping" "${CSRF[@]}" \
   -H "Content-Type: application/json" -d '{"destination":"Jakarta Selatan", "courier":"jne", "weightGram": 1000}')
 SHIP_CODE=$(echo "$SHIP_RES" | tail -n1)
 check "Shipping Quote" 200 $SHIP_CODE
 
 echo -n "  Tax Quote... "
-TAX_RES=$(curl -s -w "\n%{http_code}" -X POST "$BASE_URL/carts/$CART_ID/quote/tax")
+TAX_RES=$(curl -s -w "\n%{http_code}" -X POST "$BASE_URL/carts/$CART_ID/quote/tax" "${CSRF[@]}")
 TAX_CODE=$(echo "$TAX_RES" | tail -n1)
 check "Tax Quote" 200 $TAX_CODE
 
@@ -173,7 +185,9 @@ echo ""
 echo ">>> 5. CHECKOUT & ORDERS"
 
 # Re-apply voucher for checkout
-curl -s -X POST "$BASE_URL/carts/$CART_ID/apply-voucher" -H "Content-Type: application/json" -d '{"code":"DISC20"}' > /dev/null
+if [ -n "$VOUCHER_CODE" ]; then
+  curl -s -X POST "$BASE_URL/carts/$CART_ID/apply-voucher" "${CSRF[@]}" -H "Content-Type: application/json" -d "{\"code\":\"$VOUCHER_CODE\"}" > /dev/null
+fi
 
 echo -n "  Create Order (Checkout)... "
 ORDER_PAYLOAD="{\"cartId\": \"$CART_ID\", \"shippingAddressId\": \"$ADDR_ID\", \"shippingService\": \"jne-reg\", \"shippingCost\": 15000, \"paymentMethod\": \"bank_transfer\", \"notes\": \"Please call before delivery\"}"
@@ -220,17 +234,124 @@ else
 fi
 
 # =====================
+# 5b. CHECKOUT WITHOUT PROVIDER (checkout_without_provider)
+# =====================
+# Contract (docs/contracts/checkout.md): when the payment provider cannot create
+# an intent, checkout still returns 201 with status pending_payment, an empty
+# paymentUrl and a null paymentExpiry; the customer retries via
+# POST /payments/intent. Run against an API started with PAYMENT_PROVIDER=midtrans
+# and no MIDTRANS_SERVER_KEY. Against a configured provider (paymentUrl set) the
+# case is skipped, since the provider is process-wide.
+echo ""
+echo ">>> 5b. CHECKOUT WITHOUT PROVIDER"
+NP_CART_ID=$(curl -s -X POST $BASE_URL/carts "${CSRF[@]}" -H "Content-Type: application/json" -d '{}' | jq -r '.data.cartId')
+if [ -z "$VARIANT_ID" ]; then NP_ITEM="{\"productId\": \"$PROD_ID\", \"qty\": 1}"; else NP_ITEM="{\"productId\": \"$PROD_ID\", \"variantId\": \"$VARIANT_ID\", \"qty\": 1}"; fi
+NP_ADD_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE_URL/carts/$NP_CART_ID/items" "${CSRF[@]}" -H "Content-Type: application/json" -d "$NP_ITEM")
+echo -n "  Add Item (cart $NP_CART_ID)... "
+check "Add Item" 200 $NP_ADD_CODE
+
+echo -n "  checkout_without_provider: POST /checkout... "
+NP_PAYLOAD="{\"cartId\": \"$NP_CART_ID\", \"shippingAddressId\": \"$ADDR_ID\", \"shippingService\": \"jne-reg\", \"shippingCost\": 15000, \"paymentMethod\": \"bank_transfer\"}"
+NP_RES=$(curl -s -w "\n%{http_code}" -X POST $BASE_URL/checkout \
+  -H "Content-Type: application/json" -H "Authorization: Bearer $TOKEN" -d "$NP_PAYLOAD")
+NP_BODY=$(echo "$NP_RES" | head -n1)
+NP_CODE=$(echo "$NP_RES" | tail -n1)
+if [ "$NP_CODE" -ne 201 ]; then echo "FAIL (expected 201, got $NP_CODE): $NP_BODY"; exit 1; fi
+echo "PASS"
+NP_ORDER_ID=$(echo "$NP_BODY" | jq -r '.data.orderId')
+NP_STATUS=$(echo "$NP_BODY" | jq -r '.data.status')
+NP_URL_SET=$(echo "$NP_BODY" | jq -r '.data.paymentUrl != ""')
+if [ "$NP_URL_SET" = "true" ]; then
+  echo "  SKIP checkout_without_provider assertions (payment provider is configured)"
+else
+  if [ "$NP_STATUS" != "pending_payment" ]; then echo "  FAIL status: got '$NP_STATUS', want pending_payment"; exit 1; fi
+  if [ "$(echo "$NP_BODY" | jq -r '.data.paymentUrl == ""')" != "true" ]; then echo "  FAIL paymentUrl not empty string"; exit 1; fi
+  if [ "$(echo "$NP_BODY" | jq -r '.data | has("paymentExpiry") and .paymentExpiry == null')" != "true" ]; then echo "  FAIL paymentExpiry not null"; exit 1; fi
+  echo "  PASS status=pending_payment paymentUrl=\"\" paymentExpiry=null (order $NP_ORDER_ID)"
+  echo -n "  checkout_without_provider: GET /orders/{id}... "
+  NP_GET_RES=$(curl -s -w "\n%{http_code}" -X GET "$BASE_URL/orders/$NP_ORDER_ID" -H "Authorization: Bearer $TOKEN")
+  NP_GET_CODE=$(echo "$NP_GET_RES" | tail -n1)
+  check "Get Order" 200 $NP_GET_CODE
+  NP_GET_STATUS=$(echo "$NP_GET_RES" | head -n1 | jq -r '.data.status')
+  if [ "$NP_GET_STATUS" != "pending_payment" ]; then echo "  FAIL order status: got '$NP_GET_STATUS', want pending_payment"; exit 1; fi
+  echo "  PASS order still pending_payment"
+fi
+
+# =====================
+# 5c. LATE RETRY AFTER EXPIRY (late_retry_after_expiry, opt-in: VERIFY_SLOW=1)
+# =====================
+# A payment retry after the order's stock reservation expired must be refused
+# with 409 RESERVATION_EXPIRED and must cancel the order. Opt-in because it
+# waits for the reservation TTL: start the API with PAYMENT_INTENT_EXPIRES_MIN=1
+# (the reservation TTL is wired from it) and, to mirror the documented flow,
+# PAYMENT_PROVIDER=midtrans without MIDTRANS_SERVER_KEY. No other checkout may
+# run on the tenant during the wait: its sweep would cancel the order first and
+# the retry would then get ORDER_NOT_PAYABLE instead.
+# Run: VERIFY_SLOW=1 BASE_URL=http://localhost:58081/api/v1 ./verify_all.sh
+if [ "${VERIFY_SLOW:-0}" = "1" ]; then
+echo ""
+echo ">>> 5c. LATE RETRY AFTER EXPIRY (VERIFY_SLOW=1)"
+LR_WAIT="${VERIFY_SLOW_WAIT:-65}"
+LR_CART_ID=$(curl -s -X POST $BASE_URL/carts "${CSRF[@]}" -H "Content-Type: application/json" -d '{}' | jq -r '.data.cartId')
+LR_ADD_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE_URL/carts/$LR_CART_ID/items" "${CSRF[@]}" -H "Content-Type: application/json" -d "$NP_ITEM")
+echo -n "  Add Item (cart $LR_CART_ID)... "
+check "Add Item" 200 $LR_ADD_CODE
+echo -n "  late_retry_after_expiry: POST /checkout... "
+LR_PAYLOAD="{\"cartId\": \"$LR_CART_ID\", \"shippingAddressId\": \"$ADDR_ID\", \"shippingService\": \"jne-reg\", \"shippingCost\": 15000, \"paymentMethod\": \"bank_transfer\"}"
+LR_RES=$(curl -s -w "\n%{http_code}" -X POST $BASE_URL/checkout \
+  -H "Content-Type: application/json" -H "Authorization: Bearer $TOKEN" -d "$LR_PAYLOAD")
+LR_BODY=$(echo "$LR_RES" | head -n1)
+LR_CODE=$(echo "$LR_RES" | tail -n1)
+if [ "$LR_CODE" -ne 201 ]; then echo "FAIL (expected 201, got $LR_CODE): $LR_BODY"; exit 1; fi
+echo "PASS"
+LR_ORDER_ID=$(echo "$LR_BODY" | jq -r '.data.orderId')
+echo "  waiting ${LR_WAIT}s for the reservation of order $LR_ORDER_ID to expire..."
+sleep "$LR_WAIT"
+
+echo -n "  late_retry_after_expiry: POST /payments/intent... "
+LR_INTENT_RES=$(curl -s -w "\n%{http_code}" -X POST "$BASE_URL/payments/intent" \
+  -H "Content-Type: application/json" -H "Authorization: Bearer $TOKEN" \
+  -d "{\"orderId\": \"$LR_ORDER_ID\", \"channel\": \"bank_transfer\"}")
+LR_INTENT_BODY=$(echo "$LR_INTENT_RES" | head -n1)
+LR_INTENT_CODE=$(echo "$LR_INTENT_RES" | tail -n1)
+LR_INTENT_ERR=$(echo "$LR_INTENT_BODY" | jq -r '.error.code // empty')
+if [ "$LR_INTENT_CODE" -ne 409 ] || [ "$LR_INTENT_ERR" != "RESERVATION_EXPIRED" ]; then
+  echo "FAIL (expected 409 RESERVATION_EXPIRED, got $LR_INTENT_CODE $LR_INTENT_ERR): $LR_INTENT_BODY"; exit 1
+fi
+echo "PASS (409 RESERVATION_EXPIRED)"
+
+echo -n "  late_retry_after_expiry: GET /orders/{id}... "
+LR_GET_RES=$(curl -s -w "\n%{http_code}" -X GET "$BASE_URL/orders/$LR_ORDER_ID" -H "Authorization: Bearer $TOKEN")
+check "Get Order" 200 $(echo "$LR_GET_RES" | tail -n1)
+LR_GET_STATUS=$(echo "$LR_GET_RES" | head -n1 | jq -r '.data.status')
+if [ "$LR_GET_STATUS" != "cancelled" ]; then echo "  FAIL order status: got '$LR_GET_STATUS', want cancelled"; exit 1; fi
+echo "  PASS order cancelled"
+
+echo -n "  late_retry_after_expiry: GET /payments/{id}/status... "
+LR_PAY_RES=$(curl -s -w "\n%{http_code}" -X GET "$BASE_URL/payments/$LR_ORDER_ID/status" -H "Authorization: Bearer $TOKEN")
+check "Payment Status" 200 $(echo "$LR_PAY_RES" | tail -n1)
+LR_PAY_STATUS=$(echo "$LR_PAY_RES" | head -n1 | jq -r '.data.status')
+if [ -z "$LR_PAY_STATUS" ] || [ "$LR_PAY_STATUS" = "PENDING" ] || [ "$LR_PAY_STATUS" = "null" ]; then
+  echo "  FAIL payment status: got '$LR_PAY_STATUS', want anything but PENDING"; exit 1
+fi
+echo "  PASS payment status $LR_PAY_STATUS (not PENDING)"
+else
+echo ""
+echo ">>> 5c. LATE RETRY AFTER EXPIRY... SKIP (opt-in: VERIFY_SLOW=1)"
+fi
+
+# =====================
 # 6. HEALTH
 # =====================
 echo ""
 echo ">>> 6. HEALTH"
 echo -n "  Liveness... "
-LIVE_RES=$(curl -s -w "\n%{http_code}" "http://localhost:8080/health/live")
+LIVE_RES=$(curl -s -w "\n%{http_code}" "$HEALTH_URL/health/live")
 LIVE_CODE=$(echo "$LIVE_RES" | tail -n1)
 check "Liveness" 200 $LIVE_CODE
 
 echo -n "  Readiness... "
-READY_RES=$(curl -s -w "\n%{http_code}" "http://localhost:8080/health/ready")
+READY_RES=$(curl -s -w "\n%{http_code}" "$HEALTH_URL/health/ready")
 READY_CODE=$(echo "$READY_RES" | tail -n1)
 check "Readiness" 200 $READY_CODE
 

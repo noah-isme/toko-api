@@ -54,6 +54,10 @@ type Querier interface {
 	AdminUpdateProductVariant(ctx context.Context, arg AdminUpdateProductVariantParams) (ProductVariant, error)
 	AdminVoucherStats(ctx context.Context, tenantID pgtype.UUID) (AdminVoucherStatsRow, error)
 	AnswerQuestion(ctx context.Context, arg AnswerQuestionParams) (ProductQuestion, error)
+	// Cancels an order only while it is still PENDING_PAYMENT. Used by the expiry
+	// paths (CreateIntent guard, checkout sweep), which must never cancel a PAID
+	// order. pgx.ErrNoRows means the order is not cancellable: skip it.
+	CancelPendingOrderForTenant(ctx context.Context, arg CancelPendingOrderForTenantParams) (pgtype.UUID, error)
 	CheckFavorite(ctx context.Context, arg CheckFavoriteParams) (int32, error)
 	CheckQuestionVote(ctx context.Context, arg CheckQuestionVoteParams) (pgtype.UUID, error)
 	CheckUserReview(ctx context.Context, arg CheckUserReviewParams) (pgtype.UUID, error)
@@ -105,6 +109,7 @@ type Querier interface {
 	DeleteWebhookEndpoint(ctx context.Context, id pgtype.UUID) error
 	DequeueDueDeliveries(ctx context.Context, limit int32) ([]WebhookDelivery, error)
 	EnqueueDelivery(ctx context.Context, arg EnqueueDeliveryParams) (WebhookDelivery, error)
+	ExpirePendingPaymentsByOrder(ctx context.Context, arg ExpirePendingPaymentsByOrderParams) error
 	FindCartItemByProductVariant(ctx context.Context, arg FindCartItemByProductVariantParams) (CartItem, error)
 	GetActiveCartByAnon(ctx context.Context, arg GetActiveCartByAnonParams) (Cart, error)
 	GetActiveCartByUser(ctx context.Context, arg GetActiveCartByUserParams) (Cart, error)
@@ -122,6 +127,9 @@ type Querier interface {
 	GetEmailVerificationByToken(ctx context.Context, token string) (EmailVerification, error)
 	GetFrequentlyBoughtTogether(ctx context.Context, arg GetFrequentlyBoughtTogetherParams) ([]GetFrequentlyBoughtTogetherRow, error)
 	GetLatestPaymentByOrder(ctx context.Context, orderID pgtype.UUID) (Payment, error)
+	// Tenant-scoped, locking variant of GetLatestPaymentByOrder. Taken after the
+	// order's reservations and before the order row (global lock order).
+	GetLatestPaymentByOrderForTenant(ctx context.Context, arg GetLatestPaymentByOrderForTenantParams) (Payment, error)
 	GetLoyaltyProfile(ctx context.Context, userID pgtype.UUID) (GetLoyaltyProfileRow, error)
 	GetLoyaltyTransactionCount(ctx context.Context, userID pgtype.UUID) (int64, error)
 	GetLoyaltyTransactions(ctx context.Context, arg GetLoyaltyTransactionsParams) ([]GetLoyaltyTransactionsRow, error)
@@ -186,6 +194,9 @@ type Querier interface {
 	ListFavorites(ctx context.Context, arg ListFavoritesParams) ([]ListFavoritesRow, error)
 	ListImagesByProduct(ctx context.Context, productID pgtype.UUID) ([]ProductImage, error)
 	ListInventoryReservationsByOrder(ctx context.Context, orderID pgtype.UUID) ([]InventoryReservation, error)
+	// Locks an order's reservations first (global lock order: reservations ORDER
+	// BY id -> payment -> order) before deciding whether the order is payable.
+	ListInventoryReservationsByOrderForUpdate(ctx context.Context, arg ListInventoryReservationsByOrderForUpdateParams) ([]InventoryReservation, error)
 	ListNewsletterSubscribers(ctx context.Context, arg ListNewsletterSubscribersParams) ([]NewsletterSubscriber, error)
 	ListNotifications(ctx context.Context, arg ListNotificationsParams) ([]Notification, error)
 	ListOrderItemsByOrder(ctx context.Context, orderID pgtype.UUID) ([]OrderItem, error)
@@ -236,6 +247,11 @@ type Querier interface {
 	UpdateLoyaltyProfilePoints(ctx context.Context, arg UpdateLoyaltyProfilePointsParams) (UpdateLoyaltyProfilePointsRow, error)
 	UpdateOrderStatus(ctx context.Context, arg UpdateOrderStatusParams) error
 	UpdateOrderStatusIfAllowed(ctx context.Context, arg UpdateOrderStatusIfAllowedParams) (pgtype.UUID, error)
+	// Tenant-scoped variant of UpdateOrderStatusIfAllowed (same transition
+	// predicate). pgx.ErrNoRows means the transition is not allowed. The explicit
+	// ::order_status casts are required: without them Postgres infers the
+	// parameter as text from the IN lists and rejects the SET (SQLSTATE 42804).
+	UpdateOrderStatusIfAllowedForTenant(ctx context.Context, arg UpdateOrderStatusIfAllowedForTenantParams) (pgtype.UUID, error)
 	UpdatePaymentStatus(ctx context.Context, arg UpdatePaymentStatusParams) error
 	UpdateQuestionVoteCount(ctx context.Context, questionID pgtype.UUID) (int32, error)
 	UpdateShipmentStatus(ctx context.Context, arg UpdateShipmentStatusParams) (pgtype.UUID, error)

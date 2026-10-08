@@ -401,14 +401,29 @@ func main() {
 		"stub": payment.Midtrans{Stub: true, Sandbox: true},
 	}
 	activeProvider := providers[cfg.PaymentProvider]
-	if activeProvider == nil {
+	providerKey := cfg.PaymentProvider
+	fellBack := activeProvider == nil
+	if fellBack {
 		activeProvider = providers["midtrans"]
+		providerKey = "midtrans"
+	}
+	// One startup warning when the active provider cannot create intents.
+	switch {
+	case fellBack:
+		logger.Warn().Str("paymentProvider", cfg.PaymentProvider).
+			Msg("unrecognised PAYMENT_PROVIDER, falling back to midtrans: set MIDTRANS_SERVER_KEY (or PAYMENT_PROVIDER=xendit with XENDIT_SECRET_KEY), or PAYMENT_PROVIDER=stub for local development; without a key POST /checkout still creates orders but payment intents fail")
+	case providerKey == "midtrans" && strings.TrimSpace(cfg.MidtransServerKey) == "":
+		logger.Warn().Msg("payment provider midtrans has no MIDTRANS_SERVER_KEY: set MIDTRANS_SERVER_KEY, or PAYMENT_PROVIDER=stub for local development; without a key POST /checkout still creates orders but payment intents fail")
+	case providerKey == "xendit" && strings.TrimSpace(cfg.XenditSecretKey) == "":
+		logger.Warn().Msg("payment provider xendit has no XENDIT_SECRET_KEY: set XENDIT_SECRET_KEY, or PAYMENT_PROVIDER=stub for local development; without a key POST /checkout still creates orders but payment intents fail")
 	}
 	paymentSvc := &payment.Service{
 		Q:               queries,
 		Provider:        activeProvider,
 		IntentTTL:       cfg.PaymentIntentTTL,
 		CallbackBaseURL: cfg.PaymentCallbackBaseURL,
+		Pool:            pool,
+		Logger:          &logger,
 	}
 	paymentHandler := &payment.Handler{Svc: paymentSvc, Q: queries, Pool: pool, BankName: cfg.PaymentBankName, BankAccountName: cfg.PaymentBankAccountName, BankAccountNumber: cfg.PaymentBankAccountNumber, QRURL: cfg.PaymentQRURL}
 
@@ -421,6 +436,7 @@ func main() {
 		Currency:                cfg.CurrencyCode,
 		Events:                  bus,
 		InventoryReservationTTL: cfg.PaymentIntentTTL,
+		Logger:                  &logger,
 	}
 	checkoutHandler := &checkout.Handler{Svc: checkoutSvc}
 
@@ -434,6 +450,7 @@ func main() {
 		Events:       bus,
 		CatalogCache: catalogCache,
 		Analytics:    nil,
+		Logger:       &logger,
 	}
 	platformHandler := &platform.Handler{Pool: pool, Providers: providers}
 

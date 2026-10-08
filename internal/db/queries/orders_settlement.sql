@@ -82,6 +82,17 @@ FROM inventory_reservations
 WHERE tenant_id = $1
   AND status = 'RESERVED'
   AND expires_at <= now()
+ORDER BY id
+FOR UPDATE;
+
+-- Locks an order's reservations first (global lock order: reservations ORDER
+-- BY id -> payment -> order) before deciding whether the order is payable.
+-- name: ListInventoryReservationsByOrderForUpdate :many
+SELECT *
+FROM inventory_reservations
+WHERE tenant_id = sqlc.arg(tenant_id)
+  AND order_id = sqlc.arg(order_id)
+ORDER BY id
 FOR UPDATE;
 
 -- name: TransitionInventoryReservation :one

@@ -76,6 +76,25 @@ func (q *Queries) CreatePayment(ctx context.Context, arg CreatePaymentParams) (P
 	return i, err
 }
 
+const expirePendingPaymentsByOrder = `-- name: ExpirePendingPaymentsByOrder :exec
+UPDATE payments
+SET status = 'EXPIRED',
+    updated_at = now()
+WHERE tenant_id = $1
+  AND order_id = $2
+  AND status = 'PENDING'
+`
+
+type ExpirePendingPaymentsByOrderParams struct {
+	TenantID pgtype.UUID `json:"tenant_id"`
+	OrderID  pgtype.UUID `json:"order_id"`
+}
+
+func (q *Queries) ExpirePendingPaymentsByOrder(ctx context.Context, arg ExpirePendingPaymentsByOrderParams) error {
+	_, err := q.db.Exec(ctx, expirePendingPaymentsByOrder, arg.TenantID, arg.OrderID)
+	return err
+}
+
 const getLatestPaymentByOrder = `-- name: GetLatestPaymentByOrder :one
 SELECT id, order_id, provider, status, provider_payload, created_at, updated_at, channel, intent_token, redirect_url, amount,
        expires_at, tenant_id
@@ -87,6 +106,45 @@ LIMIT 1
 
 func (q *Queries) GetLatestPaymentByOrder(ctx context.Context, orderID pgtype.UUID) (Payment, error) {
 	row := q.db.QueryRow(ctx, getLatestPaymentByOrder, orderID)
+	var i Payment
+	err := row.Scan(
+		&i.ID,
+		&i.OrderID,
+		&i.Provider,
+		&i.Status,
+		&i.ProviderPayload,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.Channel,
+		&i.IntentToken,
+		&i.RedirectUrl,
+		&i.Amount,
+		&i.ExpiresAt,
+		&i.TenantID,
+	)
+	return i, err
+}
+
+const getLatestPaymentByOrderForTenant = `-- name: GetLatestPaymentByOrderForTenant :one
+SELECT id, order_id, provider, status, provider_payload, created_at, updated_at, channel, intent_token, redirect_url, amount,
+       expires_at, tenant_id
+FROM payments
+WHERE tenant_id = $1
+  AND order_id = $2
+ORDER BY created_at DESC
+LIMIT 1
+FOR UPDATE
+`
+
+type GetLatestPaymentByOrderForTenantParams struct {
+	TenantID pgtype.UUID `json:"tenant_id"`
+	OrderID  pgtype.UUID `json:"order_id"`
+}
+
+// Tenant-scoped, locking variant of GetLatestPaymentByOrder. Taken after the
+// order's reservations and before the order row (global lock order).
+func (q *Queries) GetLatestPaymentByOrderForTenant(ctx context.Context, arg GetLatestPaymentByOrderForTenantParams) (Payment, error) {
+	row := q.db.QueryRow(ctx, getLatestPaymentByOrderForTenant, arg.TenantID, arg.OrderID)
 	var i Payment
 	err := row.Scan(
 		&i.ID,

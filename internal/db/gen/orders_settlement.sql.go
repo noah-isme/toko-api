@@ -97,6 +97,7 @@ FROM inventory_reservations
 WHERE tenant_id = $1
   AND status = 'RESERVED'
   AND expires_at <= now()
+ORDER BY id
 FOR UPDATE
 `
 
@@ -140,6 +141,53 @@ ORDER BY id
 
 func (q *Queries) ListInventoryReservationsByOrder(ctx context.Context, orderID pgtype.UUID) ([]InventoryReservation, error) {
 	rows, err := q.db.Query(ctx, listInventoryReservationsByOrder, orderID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []InventoryReservation
+	for rows.Next() {
+		var i InventoryReservation
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.OrderID,
+			&i.ProductID,
+			&i.VariantID,
+			&i.Qty,
+			&i.Status,
+			&i.ExpiresAt,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listInventoryReservationsByOrderForUpdate = `-- name: ListInventoryReservationsByOrderForUpdate :many
+SELECT id, tenant_id, order_id, product_id, variant_id, qty, status, expires_at, created_at, updated_at
+FROM inventory_reservations
+WHERE tenant_id = $1
+  AND order_id = $2
+ORDER BY id
+FOR UPDATE
+`
+
+type ListInventoryReservationsByOrderForUpdateParams struct {
+	TenantID pgtype.UUID `json:"tenant_id"`
+	OrderID  pgtype.UUID `json:"order_id"`
+}
+
+// Locks an order's reservations first (global lock order: reservations ORDER
+// BY id -> payment -> order) before deciding whether the order is payable.
+func (q *Queries) ListInventoryReservationsByOrderForUpdate(ctx context.Context, arg ListInventoryReservationsByOrderForUpdateParams) ([]InventoryReservation, error) {
+	rows, err := q.db.Query(ctx, listInventoryReservationsByOrderForUpdate, arg.TenantID, arg.OrderID)
 	if err != nil {
 		return nil, err
 	}

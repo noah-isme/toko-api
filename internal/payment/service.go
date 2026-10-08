@@ -5,18 +5,23 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/rs/zerolog"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/noah-isme/backend-toko/internal/cart"
+	"github.com/noah-isme/backend-toko/internal/common"
 	dbgen "github.com/noah-isme/backend-toko/internal/db/gen"
 	"github.com/noah-isme/backend-toko/internal/obs"
+	"github.com/noah-isme/backend-toko/internal/tenant"
 )
 
 // Service coordinates payment intents and status retrieval.
@@ -25,6 +30,23 @@ type Service struct {
 	Provider        Provider
 	IntentTTL       time.Duration
 	CallbackBaseURL string
+	// Pool runs the payable guard transaction in CreateIntent. Nil skips the
+	// guard with a warning (unit tests only).
+	Pool *pgxpool.Pool
+	// Logger is optional; nil disables payment warnings.
+	Logger *zerolog.Logger
+}
+
+func tenantFromContext(ctx context.Context) (pgtype.UUID, bool) {
+	raw, ok := tenant.FromContext(ctx)
+	if !ok {
+		return pgtype.UUID{}, false
+	}
+	id, err := cart.ToUUID(raw)
+	if err != nil {
+		return pgtype.UUID{}, false
+	}
+	return id, true
 }
 
 // CreateIntent creates (or reuses) a payment intent for the provided order.
@@ -67,12 +89,29 @@ func (s *Service) CreateIntent(ctx context.Context, orderID string, amount int64
 	if err != nil {
 		return zero, err
 	}
+	// Never trust order.TenantID alone: the caller's tenant must own the order.
+	tenantUUID, ok := tenantFromContext(ctx)
+	if !ok || !cart.UUIDEqual(tenantUUID, order.TenantID) {
+		return zero, common.NewAppError("NOT_FOUND", "order not found", http.StatusNotFound, nil)
+	}
 	if order.Status != dbgen.OrderStatusPENDINGPAYMENT {
-		return zero, fmt.Errorf("order status %s does not allow new intents", order.Status)
+		return zero, errOrderNotPayable(fmt.Sprintf("order status %s does not allow payment", order.Status))
 	}
 	expectedAmount := order.PricingTotal
 	if amount > 0 && amount != expectedAmount {
 		return zero, fmt.Errorf("amount mismatch: got %d expected %d", amount, expectedAmount)
+	}
+	// Refuse a payment for an order whose stock reservation is gone, and cancel
+	// it, before reusing or creating an intent.
+	if s.Pool != nil {
+		liveUntil, err := s.runPayableGuard(ctx, tenantUUID, order)
+		if err != nil {
+			return zero, err
+		}
+		// The provider intent must not outlive the stock reservation.
+		ttl = capIntentTTL(ttl, liveUntil, time.Now())
+	} else if s.Logger != nil {
+		s.Logger.Warn().Str("orderId", orderID).Msg("payment: no database pool configured; payable guard skipped")
 	}
 
 	existing, err := s.Q.GetLatestPaymentByOrder(ctx, orderUUID)
@@ -160,6 +199,19 @@ func (s *Service) CreateIntent(ctx context.Context, orderID string, amount int64
 	return payment, nil
 }
 
+// StatusRefundPending is reported by ConsolidatedStatus when the latest
+// payment is PAID but the order never reached a paid state (the money arrived
+// after the order was cancelled; operations must refund it manually).
+const StatusRefundPending = "REFUND_PENDING"
+
+// statusQueries is the slice of *dbgen.Queries ConsolidatedStatus reads.
+type statusQueries interface {
+	GetLatestPaymentByOrder(ctx context.Context, orderID pgtype.UUID) (dbgen.Payment, error)
+	GetOrderByID(ctx context.Context, id pgtype.UUID) (dbgen.Order, error)
+}
+
+var _ statusQueries = (*dbgen.Queries)(nil)
+
 // ConsolidatedStatus returns the best-known status for an order payment.
 func (s *Service) ConsolidatedStatus(ctx context.Context, orderID string) (string, error) {
 	if s == nil || s.Q == nil {
@@ -169,14 +221,28 @@ func (s *Service) ConsolidatedStatus(ctx context.Context, orderID string) (strin
 	if err != nil {
 		return "", fmt.Errorf("invalid order id: %w", err)
 	}
-	payment, err := s.Q.GetLatestPaymentByOrder(ctx, orderUUID)
+	return consolidatedStatus(ctx, s.Q, orderUUID)
+}
+
+func consolidatedStatus(ctx context.Context, q statusQueries, orderUUID pgtype.UUID) (string, error) {
+	payment, err := q.GetLatestPaymentByOrder(ctx, orderUUID)
 	if err == nil {
-		return string(payment.Status), nil
+		if payment.Status != dbgen.PaymentStatusPAID {
+			return string(payment.Status), nil
+		}
+		ord, err := q.GetOrderByID(ctx, orderUUID)
+		if err != nil {
+			return "", err
+		}
+		if orderReachedPaid(ord.Status) {
+			return string(payment.Status), nil
+		}
+		return StatusRefundPending, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return "", err
 	}
-	ord, err := s.Q.GetOrderByID(ctx, orderUUID)
+	ord, err := q.GetOrderByID(ctx, orderUUID)
 	if err != nil {
 		return "", err
 	}
@@ -189,6 +255,18 @@ func (s *Service) ConsolidatedStatus(ctx context.Context, orderID string) (strin
 		fallthrough
 	default:
 		return "PENDING", nil
+	}
+}
+
+// orderReachedPaid reports whether an order status is PAID or a later
+// fulfilment state.
+func orderReachedPaid(status dbgen.OrderStatus) bool {
+	switch status {
+	case dbgen.OrderStatusPAID, dbgen.OrderStatusPACKED, dbgen.OrderStatusSHIPPED,
+		dbgen.OrderStatusOUTFORDELIVERY, dbgen.OrderStatusDELIVERED:
+		return true
+	default:
+		return false
 	}
 }
 
