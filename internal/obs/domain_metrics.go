@@ -30,6 +30,17 @@ var (
 	// IdempotencyFailOpenTotal counts requests served without an idempotency
 	// key because the idempotency store (Redis) failed.
 	IdempotencyFailOpenTotal prometheus.Counter
+	// PaymentRefundNeededTotal counts payments that reached PAID for an order
+	// that could not be settled (payment.refund_needed events).
+	PaymentRefundNeededTotal *prometheus.CounterVec
+)
+
+// RefundNeededProviders and RefundNeededReasons are the label values
+// pre-initialised on PaymentRefundNeededTotal. The reasons mirror the
+// refundReason* constants in internal/payment (a payment test pins them).
+var (
+	RefundNeededProviders = []string{"midtrans", "xendit", "stub"}
+	RefundNeededReasons   = []string{"order_not_payable", "no_committable_reservation"}
 )
 
 // MustRegisterDomainMetrics initialises and registers domain-specific Prometheus collectors.
@@ -84,6 +95,11 @@ func MustRegisterDomainMetrics(namespace string, reg prometheus.Registerer) {
 			Name:      "idempotency_fail_open_total",
 			Help:      "Requests served without an idempotency key because the idempotency store failed.",
 		})
+		PaymentRefundNeededTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: namespace,
+			Name:      "payment_refund_needed_total",
+			Help:      "Payments that reached PAID for an order that could not be settled; each needs a manual refund.",
+		}, []string{"provider", "reason"})
 
 		mustRegisterCollector(reg, PaymentIntentTotal, func(existing prometheus.Collector) {
 			if v, ok := existing.(*prometheus.CounterVec); ok {
@@ -130,10 +146,28 @@ func MustRegisterDomainMetrics(namespace string, reg prometheus.Registerer) {
 				IdempotencyFailOpenTotal = v
 			}
 		})
+		mustRegisterCollector(reg, PaymentRefundNeededTotal, func(existing prometheus.Collector) {
+			if v, ok := existing.(*prometheus.CounterVec); ok {
+				PaymentRefundNeededTotal = v
+			}
+		})
 		// Pre-initialise the known scope so the first fail-open event shows up
 		// as a non-zero increase() instead of a series appearing at 1.
 		LockFailOpenTotal.WithLabelValues(LockScopePaymentIntent)
+		for _, provider := range RefundNeededProviders {
+			for _, reason := range RefundNeededReasons {
+				PaymentRefundNeededTotal.WithLabelValues(provider, reason)
+			}
+		}
 	})
+}
+
+// IncPaymentRefundNeeded records one refund-needed payment. It is a no-op
+// until MustRegisterDomainMetrics has run.
+func IncPaymentRefundNeeded(provider, reason string) {
+	if PaymentRefundNeededTotal != nil {
+		PaymentRefundNeededTotal.WithLabelValues(provider, reason).Inc()
+	}
 }
 
 // LockScopePaymentIntent labels lock fail-open events of payment intent creation.

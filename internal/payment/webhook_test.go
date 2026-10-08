@@ -15,6 +15,8 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	redis "github.com/redis/go-redis/v9"
 	"github.com/rs/zerolog"
 
@@ -22,6 +24,7 @@ import (
 	"github.com/noah-isme/backend-toko/internal/common"
 	dbgen "github.com/noah-isme/backend-toko/internal/db/gen"
 	"github.com/noah-isme/backend-toko/internal/events"
+	"github.com/noah-isme/backend-toko/internal/obs"
 )
 
 // webhookDB is the shared in-memory state behind the webhook stubs. It
@@ -390,9 +393,23 @@ func TestWebhookPaidOnCancelledOrderNeedsRefund(t *testing.T) {
 	f := newWebhookFixture(t, "PAID")
 	f.db.order.Status = dbgen.OrderStatusCANCELLED
 	f.db.reservations[0].Status = dbgen.InventoryReservationStatusRELEASED
+	obs.MustRegisterDomainMetrics("toko", prometheus.NewRegistry())
+	refundCounter := obs.PaymentRefundNeededTotal.WithLabelValues("midtrans", refundReasonOrderNotPayable)
+	before := testutil.ToFloat64(refundCounter)
 	rec := f.deliver(t, f.h, `{"n":2}`)
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if got := testutil.ToFloat64(refundCounter) - before; got != 1 {
+		t.Fatalf("refund_needed counter delta = %v, want 1", got)
+	}
+	// A duplicate PAID delivery (different body, so not a replay) sees the
+	// payment already PAID: no second refund flag, counter unchanged.
+	if dup := f.deliver(t, f.h, `{"n":"2-dup"}`); dup.Code != http.StatusNoContent {
+		t.Fatalf("duplicate status = %d body=%s", dup.Code, dup.Body.String())
+	}
+	if got := testutil.ToFloat64(refundCounter) - before; got != 1 {
+		t.Fatalf("refund_needed counter delta after duplicate = %v, want 1", got)
 	}
 	if f.db.payment.Status != dbgen.PaymentStatusPAID {
 		t.Fatalf("payment = %s, want PAID (the money arrived)", f.db.payment.Status)
@@ -727,5 +744,83 @@ func TestConsolidatedStatusRefundPending(t *testing.T) {
 				t.Fatalf("status = %q err=%v, want %q", got, err, tc.want)
 			}
 		})
+	}
+}
+
+// The obs package pre-initialises the refund-needed series from its own copy
+// of the reason strings; they must match the reasons the webhook emits.
+func TestRefundNeededReasonsMatchObs(t *testing.T) {
+	want := map[string]bool{refundReasonOrderNotPayable: false, refundReasonNoReservation: false}
+	for _, r := range obs.RefundNeededReasons {
+		if _, ok := want[r]; !ok {
+			t.Fatalf("obs reason %q is not emitted by the webhook", r)
+		}
+		want[r] = true
+	}
+	for r, seen := range want {
+		if !seen {
+			t.Fatalf("webhook reason %q missing from obs.RefundNeededReasons", r)
+		}
+	}
+}
+
+// REFUNDED is terminal: once admin mark-refunded wrote it, a re-sent
+// settlement or pending delivery is acknowledged and writes nothing, and a
+// provider refund notification never writes REFUNDED (or anything else) on a
+// PAID payment.
+func TestWebhookRefundedIsTerminal(t *testing.T) {
+	cases := []struct {
+		name          string
+		paymentStatus dbgen.PaymentStatus
+		orderStatus   dbgen.OrderStatus
+		incoming      string
+		wantLog       string
+	}{
+		{"refunded + settlement (normalised PAID)", dbgen.PaymentStatusREFUNDED, dbgen.OrderStatusCANCELLED, "PAID", refundedTerminalLogMessage},
+		{"refunded + pending", dbgen.PaymentStatusREFUNDED, dbgen.OrderStatusCANCELLED, "pending", refundedTerminalLogMessage},
+		{"paid + provider refund", dbgen.PaymentStatusPAID, dbgen.OrderStatusPAID, "refund", providerRefundIgnoredLogMsg},
+		{"paid + provider REFUNDED", dbgen.PaymentStatusPAID, dbgen.OrderStatusPAID, "REFUNDED", providerRefundIgnoredLogMsg},
+	}
+	obs.MustRegisterDomainMetrics("toko", prometheus.NewRegistry())
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWebhookFixture(t, tc.incoming)
+			f.db.payment.Status = tc.paymentStatus
+			f.db.order.Status = tc.orderStatus
+			counter := obs.PaymentRefundNeededTotal.WithLabelValues("midtrans", refundReasonOrderNotPayable)
+			before := testutil.ToFloat64(counter)
+
+			rec := f.deliver(t, f.h, `{"n":"`+tc.name+`"}`)
+			if rec.Code != http.StatusNoContent {
+				t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
+			}
+			if f.db.payment.Status != tc.paymentStatus || f.db.order.Status != tc.orderStatus {
+				t.Fatalf("payment=%s order=%s, want %s/%s (untouched)", f.db.payment.Status, f.db.order.Status, tc.paymentStatus, tc.orderStatus)
+			}
+			if got := strings.Join(f.db.calls, ","); got != "lock_reservations,lock_payment" {
+				t.Fatalf("calls = %s, want only the two locked reads", got)
+			}
+			if f.db.paidTransitions != 0 || f.db.stockReleases != 0 || f.db.flashCommits != 0 || f.db.flashReleases != 0 || len(f.db.voucherUsages) != 0 {
+				t.Fatalf("side effects: transitions=%d stock=%d flash=%d/%d vouchers=%d",
+					f.db.paidTransitions, f.db.stockReleases, f.db.flashCommits, f.db.flashReleases, len(f.db.voucherUsages))
+			}
+			if len(f.events.topics) != 0 {
+				t.Fatalf("events = %v, want none", f.events.topics)
+			}
+			if got := testutil.ToFloat64(counter) - before; got != 0 {
+				t.Fatalf("refund_needed counter delta = %v, want 0", got)
+			}
+			if logs := f.logs.String(); !strings.Contains(logs, tc.wantLog) {
+				t.Fatalf("missing log %q: %s", tc.wantLog, logs)
+			}
+		})
+	}
+}
+
+func TestNormaliseWebhookStatusRefunded(t *testing.T) {
+	for _, in := range []string{"REFUNDED", "refunded", "refund", " Refund "} {
+		if got := normaliseWebhookStatus(in); got != dbgen.PaymentStatusREFUNDED {
+			t.Fatalf("normaliseWebhookStatus(%q) = %s, want REFUNDED", in, got)
+		}
 	}
 }

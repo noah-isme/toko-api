@@ -476,7 +476,9 @@ func main() {
 	analyticsHandler := &analytics.Handler{Svc: analyticsSvc}
 
 	adminCatalog := &admin.CatalogHandler{Q: queries, Cache: catalogCache}
-	adminOrders := &admin.OrdersHandler{Q: queries}
+	adminOrders := &admin.OrdersHandler{Q: queries, Pool: pool}
+	// Bound here: inside the /admin route closure "admin" is the chi router.
+	refundAuditCarrier, refundAuditMetadata := admin.RefundAuditCarrier, admin.MarkRefundedAuditMetadata
 	adminAnalytics := &admin.AnalyticsHandler{Q: queries}
 
 	reviewsSvc := &reviews.Service{Q: queries}
@@ -881,6 +883,17 @@ func main() {
 			admin.Get("/orders", adminOrders.ListOrders)
 			admin.Get("/orders/stats", adminOrders.OrderStats)
 			admin.Get("/orders/{id}", adminOrders.GetOrder)
+
+			// Refund-needed payments (manual ops; no provider refund is
+			// triggered). The route-specific audit entry carries tenant,
+			// order and amount in its metadata (audit_logs has no tenant_id).
+			admin.Get("/payments/refund-needed", adminOrders.ListRefundNeeded)
+			admin.With(refundAuditCarrier, auditRecorder.Middleware(audit.HTTPConfig{
+				Action:          "payment.mark_refunded",
+				ResourceType:    "payment",
+				ResourceIDParam: "id",
+				MetadataFunc:    refundAuditMetadata,
+			})).Post("/payments/{id}/mark-refunded", adminOrders.MarkRefunded)
 
 			admin.Get("/vouchers", adminOrders.ListVouchers)
 			admin.Get("/vouchers/stats", adminOrders.VoucherStats)

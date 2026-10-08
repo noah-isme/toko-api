@@ -814,3 +814,66 @@ Note: the backend currently returns a raw array, not the standard `{ "data": ...
 ```
 
 Common error codes: `UNAUTHORIZED`, `FORBIDDEN`, `AUDIT_NOT_CONFIGURED`, `AUDIT_QUERY_FAILED`, `INTERNAL`.
+
+---
+
+## 6.20 Payments needing refund
+
+```http
+GET /api/v1/admin/payments/refund-needed?page=1&limit=20
+Authorization: Bearer <admin_token>
+```
+
+Lists the tenant's payments that need a manual refund: for each order, the **latest** payment (newest `created_at`, then `id`) is `PAID` while the order is not in `paid`, `packed`, `shipped`, `out_for_delivery` or `delivered` (typically `cancelled`). This is the same rule that makes `GET /payments/{orderId}/status` report `REFUND_PENDING`. Newest first (`paidAt` descending).
+
+**Query parameters:** `page` (default `1`), `limit` (default `20`, capped at `100`).
+
+**Response:** `200 OK`
+
+```json
+{
+  "data": [
+    {
+      "id": "payment-uuid",
+      "orderId": "order-uuid",
+      "orderNumber": "ORD-20261001-0001",
+      "provider": "midtrans",
+      "amount": 150000,
+      "orderStatus": "cancelled",
+      "paidAt": "2026-10-01T08:30:00Z",
+      "customerEmail": "buyer@example.com"
+    }
+  ],
+  "pagination": { "page": 1, "perPage": 20, "totalItems": 1 }
+}
+```
+
+`orderNumber` and `customerEmail` are omitted when unknown. `paidAt` is the payment's last update time (when it became `PAID`).
+
+Common error codes: `UNAUTHORIZED`, `FORBIDDEN`, `INTERNAL`.
+
+---
+
+## 6.21 Mark payment refunded
+
+```http
+POST /api/v1/admin/payments/{id}/mark-refunded
+Authorization: Bearer <admin_token>
+```
+
+Records that a refund-needed payment (6.20) has been refunded. This is a **manual operations action**: no provider refund is triggered; refund the money at the provider first, then call this. The payment moves `PAID -> REFUNDED` and a `payment_events` row (`status: REFUNDED`, payload `event: "admin.mark_refunded"`) is written in the same transaction. Only a payment in the refund-needed set of the caller's tenant qualifies. The action is audited (`audit_logs.action = "payment.mark_refunded"`, `resource_type = "payment"`, metadata `tenantId`, `orderId`, `amount`). Afterwards `GET /payments/{orderId}/status` reports `REFUNDED`, and the payment webhook treats `REFUNDED` as terminal (see [webhooks](webhooks.md)).
+
+**Response:** `200 OK`
+
+```json
+{
+  "data": { "id": "payment-uuid", "orderId": "order-uuid", "status": "refunded" }
+}
+```
+
+**Errors:**
+
+- `400 BAD_REQUEST` — `id` is not a UUID
+- `409 NOT_REFUNDABLE` — the payment is not in the refund-needed set (already refunded, not `PAID`, not the order's latest payment, the order is in the paid lineage, or the payment belongs to another tenant)
+
+Common error codes: `UNAUTHORIZED`, `FORBIDDEN`, `BAD_REQUEST`, `NOT_REFUNDABLE`, `INTERNAL`.

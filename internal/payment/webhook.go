@@ -203,6 +203,8 @@ const (
 	refundNeededLogMessage        = "payment received for non-payable order: refund needed"
 	refundNeededEmitErrLogMessage = "payment.refund_needed event could not be emitted; refund this payment manually"
 	downgradeIgnoredLogMessage    = "payment webhook ignored: payment already PAID, non-PAID status cannot downgrade it"
+	refundedTerminalLogMessage    = "payment webhook ignored: payment already REFUNDED (terminal)"
+	providerRefundIgnoredLogMsg   = "provider refund notification ignored; use admin mark-refunded"
 )
 
 var (
@@ -219,6 +221,7 @@ type webhookOutcome struct {
 	orderCanceled bool   // this tx cancelled the order
 	refundReason  string // non-empty: this tx moved the payment to PAID but the order could not be settled
 	ignored       bool   // payment was already PAID and the delivery carried a non-PAID status: nothing was written
+	provider      string // verified provider key of the delivery (the {provider} path parameter), metric label
 	productSlugs  map[string]struct{}
 }
 
@@ -355,6 +358,7 @@ func (h Webhook) Handle(w http.ResponseWriter, r *http.Request) {
 		h.clearAnalyticsCache(ctx)
 	}
 	if res.refundReason != "" {
+		res.provider = providerLabel
 		h.emitRefundNeeded(ctx, res)
 	}
 	if h.Events != nil {
@@ -419,6 +423,24 @@ func (h Webhook) settleInTx(ctx context.Context, q webhookQueries, tenantID, ord
 	// Derived from the locked read: only the delivery that moves the payment
 	// to PAID settles (or flags a refund); a duplicate sees PAID already.
 	shouldSettle := newStatus == dbgen.PaymentStatusPAID && payment.Status != dbgen.PaymentStatusPAID
+
+	// REFUNDED is terminal: once an admin marked the payment refunded, no
+	// delivery (a re-sent settlement or pending) may write it back, settle
+	// the order again or re-flag a refund. A provider REFUNDED notification is
+	// acknowledged and ignored whatever the payment's state, so admin
+	// mark-refunded stays the single writer of REFUNDED on this path.
+	if payment.Status == dbgen.PaymentStatusREFUNDED || newStatus == dbgen.PaymentStatusREFUNDED {
+		msg := providerRefundIgnoredLogMsg
+		if payment.Status == dbgen.PaymentStatusREFUNDED {
+			msg = refundedTerminalLogMessage
+		}
+		if h.Logger != nil {
+			h.Logger.Warn().Str("orderId", cart.UUIDString(orderID)).Str("paymentId", cart.UUIDString(payment.ID)).
+				Str("paymentStatus", string(payment.Status)).Str("incomingStatus", string(newStatus)).Msg(msg)
+		}
+		out.ignored = true
+		return out, nil
+	}
 
 	// PAID is terminal for the payment: a later non-PAID delivery (an
 	// out-of-order pending/failed/expired notification) must not downgrade it,
@@ -589,6 +611,7 @@ func (h Webhook) emitRefundNeeded(ctx context.Context, res webhookOutcome) {
 			Str("orderStatus", string(res.order.Status)).Str("reason", res.refundReason).
 			Msg(refundNeededLogMessage)
 	}
+	obs.IncPaymentRefundNeeded(res.provider, res.refundReason)
 	if h.Events == nil {
 		h.logError(errors.New("event bus not configured"), orderID, paymentID, refundNeededEmitErrLogMessage)
 		return
@@ -643,6 +666,8 @@ func normaliseWebhookStatus(status string) dbgen.PaymentStatus {
 		return dbgen.PaymentStatusFAILED
 	case "EXPIRED":
 		return dbgen.PaymentStatusEXPIRED
+	case "REFUNDED", "REFUND":
+		return dbgen.PaymentStatusREFUNDED
 	default:
 		return dbgen.PaymentStatusPENDING
 	}

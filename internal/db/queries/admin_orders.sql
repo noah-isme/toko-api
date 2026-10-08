@@ -166,3 +166,65 @@ WHERE tenant_id = sqlc.arg(tenant_id);
 DELETE FROM vouchers
 WHERE code = sqlc.arg(code)
   AND tenant_id = sqlc.arg(tenant_id);
+
+-- Refund-needed payments: the latest payment per order (same "latest" rule as
+-- GetLatestPaymentByOrder, plus id as a deterministic tie-break) is PAID while
+-- the order is outside the paid lineage. Predicate identical to the
+-- REFUND_PENDING derivation in payment.ConsolidatedStatus.
+-- name: AdminCountRefundNeededPayments :one
+WITH latest AS (
+    SELECT DISTINCT ON (order_id) *
+    FROM payments
+    WHERE tenant_id = sqlc.arg(tenant_id)
+    ORDER BY order_id, created_at DESC, id DESC
+)
+SELECT COUNT(*)
+FROM latest p
+JOIN orders o ON o.id = p.order_id AND o.tenant_id = sqlc.arg(tenant_id)
+WHERE p.status = 'PAID'
+  AND o.status NOT IN ('PAID', 'PACKED', 'SHIPPED', 'OUT_FOR_DELIVERY', 'DELIVERED');
+
+-- name: AdminListRefundNeededPayments :many
+WITH latest AS (
+    SELECT DISTINCT ON (order_id) *
+    FROM payments
+    WHERE tenant_id = sqlc.arg(tenant_id)
+    ORDER BY order_id, created_at DESC, id DESC
+)
+SELECT p.id,
+       p.order_id,
+       o.order_number,
+       p.provider,
+       p.amount,
+       o.status AS order_status,
+       p.updated_at AS paid_at,
+       u.email
+FROM latest p
+JOIN orders o ON o.id = p.order_id AND o.tenant_id = sqlc.arg(tenant_id)
+LEFT JOIN users u ON u.id = o.user_id
+WHERE p.status = 'PAID'
+  AND o.status NOT IN ('PAID', 'PACKED', 'SHIPPED', 'OUT_FOR_DELIVERY', 'DELIVERED')
+ORDER BY p.updated_at DESC, p.id
+LIMIT sqlc.arg(limit_value) OFFSET sqlc.arg(offset_value);
+
+-- Drains one refund-needed payment (manual ops: no provider refund is called).
+-- Only the latest payment of a non-paid-lineage order that is still PAID
+-- qualifies; anything else matches no row (ErrNoRows -> 409 NOT_REFUNDABLE).
+-- name: AdminMarkPaymentRefunded :one
+UPDATE payments p
+SET status = 'REFUNDED',
+    updated_at = now()
+FROM orders o
+WHERE p.id = sqlc.arg(id)
+  AND p.tenant_id = sqlc.arg(tenant_id)
+  AND o.id = p.order_id
+  AND o.tenant_id = sqlc.arg(tenant_id)
+  AND p.status = 'PAID'
+  AND o.status NOT IN ('PAID', 'PACKED', 'SHIPPED', 'OUT_FOR_DELIVERY', 'DELIVERED')
+  AND p.id = (
+      SELECT id FROM payments
+      WHERE order_id = p.order_id AND tenant_id = sqlc.arg(tenant_id)
+      ORDER BY created_at DESC, id DESC
+      LIMIT 1
+  )
+RETURNING p.id, p.order_id, p.status, p.amount;

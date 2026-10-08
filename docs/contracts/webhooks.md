@@ -39,6 +39,8 @@ On success the backend updates the payment status and settles the order inside o
 
 **Payment received for an order that cannot be settled.** When a `PAID` notification arrives and the order cannot move to `paid` (for example it was cancelled, or none of its stock reservations can be committed), the backend keeps the payment as `PAID` because the money arrived, but leaves the order as it is: no stock or voucher settlement and no `order.paid` event. It logs a warning (`payment received for non-payable order: refund needed`) and emits the `payment.refund_needed` event with payload `orderId`, `paymentId`, `amount`, `orderStatus` and `reason`. The response is still `204 No Content`. `GET /payments/{orderId}/status` then reports `REFUND_PENDING` and operations must refund the payment manually. A duplicate `PAID` delivery settles nothing and emits nothing.
 
+**`REFUNDED` is terminal; provider refund notifications are acknowledged and ignored.** Once a payment is `REFUNDED` (set by `POST /api/v1/admin/payments/{id}/mark-refunded`, see [admin 6.21](admin.md)), any later delivery for it (a re-sent `settlement`, a `pending`, an `expire`) is answered `204 No Content` and writes nothing: no status change, no settlement, no `payment.refund_needed`, no voucher usage. A provider refund notification (Midtrans `refund`, or a `REFUNDED` status) is likewise answered `204` and ignored whatever the payment's state, so the admin action stays the single writer of `REFUNDED` on this path. Every refund-needed payment also increments the Prometheus counter `toko_payment_refund_needed_total{provider,reason}` (alert `PaymentRefundNeeded`).
+
 **Common Error Response:**
 
 ```json

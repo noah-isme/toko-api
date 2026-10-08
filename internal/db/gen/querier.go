@@ -22,6 +22,11 @@ type Querier interface {
 	// catalog queries, which are cached and shaped for storefront consumption.
 	AdminCountProducts(ctx context.Context, arg AdminCountProductsParams) (int64, error)
 	AdminCountProductsTotal(ctx context.Context, tenantID pgtype.UUID) (int64, error)
+	// Refund-needed payments: the latest payment per order (same "latest" rule as
+	// GetLatestPaymentByOrder, plus id as a deterministic tie-break) is PAID while
+	// the order is outside the paid lineage. Predicate identical to the
+	// REFUND_PENDING derivation in payment.ConsolidatedStatus.
+	AdminCountRefundNeededPayments(ctx context.Context, tenantID pgtype.UUID) (int64, error)
 	AdminCountVouchers(ctx context.Context, arg AdminCountVouchersParams) (int64, error)
 	AdminCreateBrand(ctx context.Context, arg AdminCreateBrandParams) (AdminCreateBrandRow, error)
 	AdminCreateCategory(ctx context.Context, arg AdminCreateCategoryParams) (AdminCreateCategoryRow, error)
@@ -43,7 +48,12 @@ type Querier interface {
 	AdminListCategories(ctx context.Context, tenantID pgtype.UUID) ([]AdminListCategoriesRow, error)
 	AdminListOrders(ctx context.Context, arg AdminListOrdersParams) ([]AdminListOrdersRow, error)
 	AdminListProducts(ctx context.Context, arg AdminListProductsParams) ([]AdminListProductsRow, error)
+	AdminListRefundNeededPayments(ctx context.Context, arg AdminListRefundNeededPaymentsParams) ([]AdminListRefundNeededPaymentsRow, error)
 	AdminListVouchers(ctx context.Context, arg AdminListVouchersParams) ([]AdminListVouchersRow, error)
+	// Drains one refund-needed payment (manual ops: no provider refund is called).
+	// Only the latest payment of a non-paid-lineage order that is still PAID
+	// qualifies; anything else matches no row (ErrNoRows -> 409 NOT_REFUNDABLE).
+	AdminMarkPaymentRefunded(ctx context.Context, arg AdminMarkPaymentRefundedParams) (AdminMarkPaymentRefundedRow, error)
 	AdminOrderStats(ctx context.Context, arg AdminOrderStatsParams) (AdminOrderStatsRow, error)
 	AdminReplaceProductImages(ctx context.Context, arg AdminReplaceProductImagesParams) error
 	AdminSetProductStockFlag(ctx context.Context, arg AdminSetProductStockFlagParams) error

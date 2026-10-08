@@ -1,10 +1,12 @@
 package obs
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/prometheus/common/expfmt"
 )
 
 func TestFailOpenCounters(t *testing.T) {
@@ -44,5 +46,66 @@ func TestFailOpenCounters(t *testing.T) {
 		if !names[want] {
 			t.Fatalf("metric %s not registered; got %v", want, names)
 		}
+	}
+}
+
+func TestPaymentRefundNeededPreInitialised(t *testing.T) {
+	saved := PaymentRefundNeededTotal
+	PaymentRefundNeededTotal = nil
+	IncPaymentRefundNeeded("stub", "order_not_payable") // must not panic before registration
+	PaymentRefundNeededTotal = saved
+
+	reg := prometheus.NewRegistry()
+	MustRegisterDomainMetrics("toko", reg)
+	if PaymentRefundNeededTotal == nil {
+		t.Fatal("refund-needed counter not initialised")
+	}
+	// A fresh registry only receives the collectors when this test is the
+	// first to register (sync.Once); register explicitly otherwise.
+	_ = reg.Register(PaymentRefundNeededTotal)
+
+	if got := testutil.CollectAndCount(PaymentRefundNeededTotal, "toko_payment_refund_needed_total"); got != len(RefundNeededProviders)*len(RefundNeededReasons) {
+		t.Fatalf("pre-initialised series = %d, want %d", got, len(RefundNeededProviders)*len(RefundNeededReasons))
+	}
+	for _, provider := range RefundNeededProviders {
+		for _, reason := range RefundNeededReasons {
+			if v := testutil.ToFloat64(PaymentRefundNeededTotal.WithLabelValues(provider, reason)); v != 0 {
+				t.Fatalf("%s/%s = %v, want 0", provider, reason, v)
+			}
+		}
+	}
+
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("gather: %v", err)
+	}
+	found := 0
+	for _, f := range families {
+		if f.GetName() == "toko_payment_refund_needed_total" {
+			found = len(f.GetMetric())
+		}
+	}
+	if found != 6 {
+		t.Fatalf("gathered %d toko_payment_refund_needed_total series, want 6", found)
+	}
+
+	before := testutil.ToFloat64(PaymentRefundNeededTotal.WithLabelValues("stub", "order_not_payable"))
+	IncPaymentRefundNeeded("stub", "order_not_payable")
+	if v := testutil.ToFloat64(PaymentRefundNeededTotal.WithLabelValues("stub", "order_not_payable")) - before; v != 1 {
+		t.Fatalf("increment delta = %v, want 1", v)
+	}
+}
+
+// The WebhookP99Slow alert (deploy/prometheus/alerts.yml) queries
+// toko_webhook_attempt_duration_ms_bucket; pin the exposed series name.
+func TestWebhookAttemptLatencySeriesName(t *testing.T) {
+	MustRegisterDomainMetrics("toko", prometheus.NewRegistry())
+	WebhookAttemptLatency.WithLabelValues("delivered").Observe(12)
+	out, err := testutil.CollectAndFormat(WebhookAttemptLatency, expfmt.TypeTextPlain, "toko_webhook_attempt_duration_ms")
+	if err != nil {
+		t.Fatalf("format: %v", err)
+	}
+	if !strings.Contains(string(out), `toko_webhook_attempt_duration_ms_bucket{result="delivered",le="25"} `) {
+		t.Fatalf("series name drifted from the alert expression:\n%s", out)
 	}
 }

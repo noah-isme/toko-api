@@ -92,7 +92,7 @@ Authorization: Bearer <token>
 
 - `PENDING` — no successful payment yet
 - `PAID` — payment settled and the order is `paid` (or later in fulfilment)
-- `REFUND_PENDING` — the provider reported the payment as paid, but the order could not be settled (for example it was already cancelled, or its stock reservation was gone). The money was received and must be refunded manually; see `payment.refund_needed` in [webhooks](webhooks.md)
+- `REFUND_PENDING` — the provider reported the payment as paid, but the order could not be settled (for example it was already cancelled, or its stock reservation was gone). The money was received and must be refunded manually; see `payment.refund_needed` in [webhooks](webhooks.md). Admins list these payments with `GET /api/v1/admin/payments/refund-needed` ([admin 6.20](admin.md)); after the refund is made at the provider, `POST /api/v1/admin/payments/{id}/mark-refunded` ([admin 6.21](admin.md)) records it and the consolidated status becomes `REFUNDED`
 - `FAILED` — payment failed or order was cancelled
 - `EXPIRED` — payment intent expired
 - `REFUNDED` — payment refunded

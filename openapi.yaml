@@ -2959,6 +2959,83 @@ paths:
         '403': { description: Forbidden }
         '404': { description: Order not found }
         '500': { description: Server error }
+  /api/v1/admin/payments/refund-needed:
+    get:
+      summary: List payments needing a manual refund (admin)
+      description: >-
+        For each order of the caller's tenant, the latest payment (newest createdAt, then id) when it is PAID
+        while the order is not in PAID, PACKED, SHIPPED, OUT_FOR_DELIVERY or DELIVERED (the REFUND_PENDING rule).
+        Ordered by paidAt descending.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: page
+          in: query
+          schema: { type: integer, minimum: 1, default: 1 }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+      responses:
+        '200':
+          description: Refund-needed payment page
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, pagination]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/AdminRefundNeededPayment'
+                  pagination:
+                    $ref: '#/components/schemas/Pagination'
+        '401': { description: Unauthorized }
+        '403': { description: Forbidden }
+        '500': { description: Server error }
+  /api/v1/admin/payments/{id}/mark-refunded:
+    post:
+      summary: Mark a refund-needed payment as refunded (admin)
+      description: >-
+        Manual operations action: no provider refund is triggered. Moves a payment of the refund-needed set
+        (see GET /api/v1/admin/payments/refund-needed) from PAID to REFUNDED and records a payment event
+        (admin.mark_refunded) in the same transaction. Audited as payment.mark_refunded with tenantId,
+        orderId and amount in the metadata. REFUNDED is terminal for the payment webhook.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Payment ID
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Payment marked refunded
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: object
+                    required: [id, orderId, status]
+                    properties:
+                      id: { type: string, format: uuid }
+                      orderId: { type: string, format: uuid }
+                      status: { type: string, enum: [refunded] }
+        '400': { description: Invalid payment ID }
+        '401': { description: Unauthorized }
+        '403': { description: Forbidden }
+        '404': { description: Route not found. An unknown or other-tenant payment ID answers 409 NOT_REFUNDABLE. }
+        '409':
+          description: NOT_REFUNDABLE - the payment is not in the refund-needed set
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '500': { description: Server error }
   /api/v1/admin/vouchers/stats:
     get:
       summary: Voucher statistics (admin)
@@ -3421,6 +3498,21 @@ components:
         name: { type: string }
         slug: { type: string, description: Derived from name when omitted }
         parentId: { type: [string, "null"], format: uuid, description: Categories only }
+    AdminRefundNeededPayment:
+      type: object
+      required: [id, orderId, provider, amount, orderStatus, paidAt]
+      properties:
+        id: { type: string, format: uuid, description: Payment ID }
+        orderId: { type: string, format: uuid }
+        orderNumber: { type: string }
+        provider: { type: string, description: 'Payment provider key, e.g. midtrans, xendit, stub' }
+        amount: { type: integer }
+        orderStatus:
+          type: string
+          enum: [pending_payment, cancelled]
+          description: Lowercase order status; always outside the paid lineage.
+        paidAt: { type: string, format: date-time, description: When the payment became PAID (its last update) }
+        customerEmail: { type: string }
     AdminOrderSummary:
       type: object
       required: [id, status, paymentStatus, currency, total, subtotal, discount, tax, shipping, itemsCount, createdAt, updatedAt]
