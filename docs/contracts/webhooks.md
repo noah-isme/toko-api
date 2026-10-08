@@ -35,7 +35,7 @@ The `{provider}` path parameter is the payment provider key (`midtrans`, `xendit
 
 **Response:** `204 No Content`
 
-On success the backend updates the payment status and settles the order inside one transaction, and may trigger voucher settlement. The response body is empty. A duplicate delivery of the same body is answered `409 REPLAY` while its replay key is kept (the key is kept after a `204` and released after any error, so a provider retry of a failed delivery is processed).
+On success the backend updates the payment status and settles the order inside one transaction. Voucher settlement (the `voucher_usages` row and the `used_count` increment) runs inside that same transaction, so a failed or rolled-back settlement leaves no voucher usage behind; a voucher settlement failure answers `500 VOUCHER_SETTLEMENT_FAILED` and the provider retries. Lock order inside the transaction is reservations -> payment -> order -> voucher (the voucher row is locked last; no other voucher writer holds reservation/payment/order locks). The response body is empty. A duplicate delivery of the same body is answered `409 REPLAY` while its replay key is kept (the key is kept after a `204` and released after any error, so a provider retry of a failed delivery is processed).
 
 **Payment received for an order that cannot be settled.** When a `PAID` notification arrives and the order cannot move to `paid` (for example it was cancelled, or none of its stock reservations can be committed), the backend keeps the payment as `PAID` because the money arrived, but leaves the order as it is: no stock or voucher settlement and no `order.paid` event. It logs a warning (`payment received for non-payable order: refund needed`) and emits the `payment.refund_needed` event with payload `orderId`, `paymentId`, `amount`, `orderStatus` and `reason`. The response is still `204 No Content`. `GET /payments/{orderId}/status` then reports `REFUND_PENDING` and operations must refund the payment manually. A duplicate `PAID` delivery settles nothing and emits nothing.
 
@@ -50,7 +50,7 @@ On success the backend updates the payment status and settles the order inside o
 }
 ```
 
-Common error codes: `PAYMENT_NOT_CONFIGURED`, `PROVIDER_NOT_SUPPORTED`, `INVALID_BODY`, `WEBHOOK_INVALID`, `INVALID_SIGNATURE`, `REPLAY`, `INVALID_ORDER_ID`, `AMOUNT_MISMATCH`, `PAYMENT_NOT_FOUND`, `PAYMENT_UPDATE_ERROR`, `TX_ERROR`, `TX_COMMIT_ERROR`, `SETTLEMENT_FAILED` (plus other settlement errors with a `*_ERROR` / `*_FAILED` code).
+Common error codes: `PAYMENT_NOT_CONFIGURED`, `PROVIDER_NOT_SUPPORTED`, `INVALID_BODY`, `WEBHOOK_INVALID`, `INVALID_SIGNATURE`, `REPLAY`, `INVALID_ORDER_ID`, `AMOUNT_MISMATCH`, `PAYMENT_NOT_FOUND`, `PAYMENT_UPDATE_ERROR`, `TX_ERROR`, `TX_COMMIT_ERROR`, `SETTLEMENT_FAILED`, `VOUCHER_SETTLEMENT_FAILED` (plus other settlement errors with a `*_ERROR` / `*_FAILED` code).
 
 ---
 

@@ -87,39 +87,56 @@ func (s *Service) Preview(ctx context.Context, code string, userID *string, cart
 	return PreviewResult{Discount: discount, EligibleAmount: eligible, Code: voucher.Code}, nil
 }
 
-// Settle records voucher usage at order payment time ensuring idempotency.
-func (s *Service) Settle(ctx context.Context, code string, orderID pgtype.UUID, userID pgtype.UUID, amount int64) error {
-	if s == nil || s.Q == nil {
+// SettleQueries is the slice of the generated queries SettleTx needs. Callers
+// pass queries bound to their own transaction so the usage row and the
+// used_count increment commit or roll back with it.
+type SettleQueries interface {
+	GetVoucherByCodeForUpdate(ctx context.Context, code string) (dbgen.Voucher, error)
+	GetVoucherUsageByOrder(ctx context.Context, arg dbgen.GetVoucherUsageByOrderParams) (dbgen.VoucherUsage, error)
+	InsertVoucherUsage(ctx context.Context, arg dbgen.InsertVoucherUsageParams) error
+	IncreaseVoucherUsedCount(ctx context.Context, id pgtype.UUID) error
+}
+
+var _ SettleQueries = (*dbgen.Queries)(nil)
+
+// SettleTx records voucher usage at order payment time on q (the caller's
+// transaction), idempotently per (voucher, order). Every query error,
+// including the used_count increment's, is returned so the caller can roll
+// the whole settlement back.
+//
+// GetVoucherByCodeForUpdate is untenanted by design today (voucher codes are
+// globally unique); that behaviour is unchanged here.
+func (s *Service) SettleTx(ctx context.Context, q SettleQueries, code string, orderID pgtype.UUID, userID pgtype.UUID, amount int64) error {
+	if s == nil || q == nil {
 		return errors.New("voucher service not configured")
 	}
 	if strings.TrimSpace(code) == "" || !orderID.Valid || amount < 0 {
 		return nil
 	}
-	voucher, err := s.Q.GetVoucherByCodeForUpdate(ctx, code)
+	voucher, err := q.GetVoucherByCodeForUpdate(ctx, code)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
-		return err
+		return fmt.Errorf("lock voucher: %w", err)
 	}
-	if amount < 0 {
-		amount = 0
-	}
-	_, err = s.Q.GetVoucherUsageByOrder(ctx, dbgen.GetVoucherUsageByOrderParams{VoucherID: voucher.ID, OrderID: orderID})
+	_, err = q.GetVoucherUsageByOrder(ctx, dbgen.GetVoucherUsageByOrderParams{VoucherID: voucher.ID, OrderID: orderID})
 	if err == nil {
 		return nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
-		return err
+		return fmt.Errorf("read voucher usage: %w", err)
 	}
 	params := dbgen.InsertVoucherUsageParams{VoucherID: voucher.ID, OrderID: orderID, Amount: amount}
 	if userID.Valid {
 		params.UserID = userID
 	}
-	if err := s.Q.InsertVoucherUsage(ctx, params); err != nil {
-		return err
+	if err := q.InsertVoucherUsage(ctx, params); err != nil {
+		return fmt.Errorf("insert voucher usage: %w", err)
 	}
-	_ = s.Q.IncreaseVoucherUsedCount(ctx, voucher.ID)
+	if err := q.IncreaseVoucherUsedCount(ctx, voucher.ID); err != nil {
+		return fmt.Errorf("increase voucher used count: %w", err)
+	}
 	return nil
 }
 

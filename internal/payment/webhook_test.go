@@ -41,6 +41,13 @@ type webhookDB struct {
 	commitErr      error
 
 	flashCommits, flashReleases, stockReleases, paidTransitions int
+
+	// voucher state behind the voucher.SettleQueries methods
+	voucher            *dbgen.Voucher
+	voucherUsages      []dbgen.InsertVoucherUsageParams
+	voucherIncreaseErr error
+
+	commits, rollbacks int
 }
 
 func (db *webhookDB) record(call string) { db.calls = append(db.calls, call) }
@@ -69,9 +76,22 @@ type stubWebhookTx struct{ db *webhookDB }
 
 func (t stubWebhookTx) Queries() webhookQueries { return stubWebhookQueries(t) }
 
-func (t stubWebhookTx) Commit(context.Context) error { return t.db.commitErr }
+func (t stubWebhookTx) Commit(context.Context) error {
+	if t.db.commitErr != nil {
+		return t.db.commitErr
+	}
+	t.db.commits++
+	return nil
+}
 
-func (t stubWebhookTx) Rollback(context.Context) error { return nil }
+// Rollback counts only rollbacks of an uncommitted transaction (the handler
+// defers Rollback, which is a no-op after Commit).
+func (t stubWebhookTx) Rollback(context.Context) error {
+	if t.db.commits == 0 {
+		t.db.rollbacks++
+	}
+	return nil
+}
 
 type stubWebhookQueries struct{ db *webhookDB }
 
@@ -157,6 +177,36 @@ func (q stubWebhookQueries) ReleaseFlashSaleReservations(context.Context, pgtype
 func (q stubWebhookQueries) UpdateOrderStatus(_ context.Context, arg dbgen.UpdateOrderStatusParams) error {
 	q.db.record("update_order_unconditional")
 	q.db.order.Status = arg.Status
+	return nil
+}
+
+func (q stubWebhookQueries) GetVoucherByCodeForUpdate(_ context.Context, code string) (dbgen.Voucher, error) {
+	q.db.record("lock_voucher")
+	if q.db.voucher == nil || q.db.voucher.Code != code {
+		return dbgen.Voucher{}, pgx.ErrNoRows
+	}
+	return *q.db.voucher, nil
+}
+
+func (q stubWebhookQueries) GetVoucherUsageByOrder(_ context.Context, arg dbgen.GetVoucherUsageByOrderParams) (dbgen.VoucherUsage, error) {
+	for _, u := range q.db.voucherUsages {
+		if u.VoucherID == arg.VoucherID && u.OrderID == arg.OrderID {
+			return dbgen.VoucherUsage{ID: pgUUID(), VoucherID: u.VoucherID, OrderID: u.OrderID}, nil
+		}
+	}
+	return dbgen.VoucherUsage{}, pgx.ErrNoRows
+}
+
+func (q stubWebhookQueries) InsertVoucherUsage(_ context.Context, arg dbgen.InsertVoucherUsageParams) error {
+	q.db.voucherUsages = append(q.db.voucherUsages, arg)
+	return nil
+}
+
+func (q stubWebhookQueries) IncreaseVoucherUsedCount(context.Context, pgtype.UUID) error {
+	if q.db.voucherIncreaseErr != nil {
+		return q.db.voucherIncreaseErr
+	}
+	q.db.voucher.UsedCount++
 	return nil
 }
 

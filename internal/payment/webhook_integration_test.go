@@ -19,6 +19,7 @@ import (
 
 	dbgen "github.com/noah-isme/backend-toko/internal/db/gen"
 	"github.com/noah-isme/backend-toko/internal/events"
+	"github.com/noah-isme/backend-toko/internal/voucher"
 )
 
 // staleOrderStore wraps the real store so that the in-transaction order read
@@ -84,6 +85,7 @@ func TestWebhookSettlementIntegration(t *testing.T) {
 	t.Cleanup(func() {
 		for _, stmt := range []string{
 			`DELETE FROM orders WHERE tenant_id = $1`,
+			`DELETE FROM vouchers WHERE tenant_id = $1`,
 			`DELETE FROM products WHERE tenant_id = $1`,
 			`DELETE FROM tenants WHERE id = $1`,
 		} {
@@ -143,6 +145,7 @@ func TestWebhookSettlementIntegration(t *testing.T) {
 			Providers: map[string]Provider{"midtrans": fixedProvider{orderID: o.order.String(), status: status, amount: 2000}},
 			Events:    &events.Bus{Store: rec},
 			Logger:    &logger,
+			Voucher:   &voucher.Service{},
 			store:     store,
 		}
 		router := chi.NewRouter()
@@ -217,6 +220,92 @@ func TestWebhookSettlementIntegration(t *testing.T) {
 		}
 		if rec.count(events.TopicOrderPaid) != 1 || rec.count(events.TopicPaymentRefundNeeded) != 0 {
 			t.Fatalf("events = %v, want exactly one order.paid and no refund_needed", rec.topics)
+		}
+	})
+	// withVoucher creates a voucher of the fixture tenant and applies it to
+	// the order; voucherState reports the order's usage rows and used_count.
+	withVoucher := func(t *testing.T, o ids, name string) string {
+		t.Helper()
+		code := "IT-VOUCHER-" + suffix + "-" + name
+		if _, err := pool.Exec(ctx, `INSERT INTO vouchers (code, value, tenant_id) VALUES ($1, 500, $2)`, code, tenantID); err != nil {
+			t.Fatalf("insert voucher: %v", err)
+		}
+		if _, err := pool.Exec(ctx, `UPDATE orders SET applied_voucher_code = $2, pricing_discount = 500 WHERE id = $1`, o.order, code); err != nil {
+			t.Fatalf("apply voucher: %v", err)
+		}
+		return code
+	}
+	voucherState := func(t *testing.T, o ids, code string) string {
+		t.Helper()
+		var usages, used int
+		if err := pool.QueryRow(ctx, `SELECT
+			(SELECT COUNT(*) FROM voucher_usages WHERE order_id = $1),
+			(SELECT used_count FROM vouchers WHERE code = $2)`, o.order, code).Scan(&usages, &used); err != nil {
+			t.Fatalf("read voucher state: %v", err)
+		}
+		return fmt.Sprintf("usages=%d used_count=%d", usages, used)
+	}
+
+	t.Run("voucher settlement rolls back with the transaction", func(t *testing.T) {
+		o := newOrder(t, "PENDING_PAYMENT", "RESERVED")
+		code := withVoucher(t, o, "rollback")
+		h := Webhook{Voucher: &voucher.Service{}}
+		tx, err := real.Begin(ctx)
+		if err != nil {
+			t.Fatalf("begin: %v", err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		orderID := pgtype.UUID{Bytes: o.order, Valid: true}
+		out, whe := h.settleInTx(ctx, tx.Queries(), pgtype.UUID{Bytes: tenantID, Valid: true}, orderID,
+			WebhookVerifyResult{Valid: true, OrderID: o.order.String(), Status: "PAID", Amount: 2000})
+		if whe != nil {
+			t.Fatalf("settleInTx: %d %s %v", whe.status, whe.code, whe.err)
+		}
+		if !out.settled {
+			t.Fatal("order was not settled")
+		}
+		v, err := tx.Queries().GetVoucherByCodeForUpdate(ctx, code)
+		if err != nil {
+			t.Fatalf("read voucher in tx: %v", err)
+		}
+		if _, err := tx.Queries().GetVoucherUsageByOrder(ctx, dbgen.GetVoucherUsageByOrderParams{VoucherID: v.ID, OrderID: orderID}); err != nil || v.UsedCount != 1 {
+			t.Fatalf("inside the tx: usage err=%v used_count=%d, want a usage row and used_count 1", err, v.UsedCount)
+		}
+		if err := tx.Rollback(ctx); err != nil {
+			t.Fatalf("rollback: %v", err)
+		}
+		if got, want := voucherState(t, o, code), "usages=0 used_count=0"; got != want {
+			t.Fatalf("after rollback got %s, want %s", got, want)
+		}
+	})
+
+	t.Run("paid delivery settles the voucher once", func(t *testing.T) {
+		o := newOrder(t, "PENDING_PAYMENT", "RESERVED")
+		code := withVoucher(t, o, "happy")
+		rec := &eventRecorder{}
+		if status := deliverStatus(t, real, o, "PAID", rec); status != http.StatusNoContent {
+			t.Fatalf("status = %d", status)
+		}
+		if got, want := readBack(t, o), "order=PAID reservation=COMMITTED payment=PAID"; got != want {
+			t.Fatalf("got  %s\nwant %s", got, want)
+		}
+		if got, want := voucherState(t, o, code), "usages=1 used_count=1"; got != want {
+			t.Fatalf("got %s, want %s", got, want)
+		}
+	})
+
+	t.Run("refund-needed delivery does not settle the voucher", func(t *testing.T) {
+		o := newOrder(t, "CANCELLED", "RELEASED")
+		code := withVoucher(t, o, "refund")
+		rec := &eventRecorder{}
+		if status := deliverStatus(t, real, o, "PAID", rec); status != http.StatusNoContent {
+			t.Fatalf("status = %d", status)
+		}
+		if rec.count(events.TopicPaymentRefundNeeded) != 1 {
+			t.Fatalf("events = %v, want payment.refund_needed", rec.topics)
+		}
+		if got, want := voucherState(t, o, code), "usages=0 used_count=0"; got != want {
+			t.Fatalf("got %s, want %s", got, want)
 		}
 	})
 }

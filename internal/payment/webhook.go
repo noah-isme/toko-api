@@ -27,6 +27,7 @@ import (
 	dbgen "github.com/noah-isme/backend-toko/internal/db/gen"
 	"github.com/noah-isme/backend-toko/internal/events"
 	"github.com/noah-isme/backend-toko/internal/obs"
+	"github.com/noah-isme/backend-toko/internal/voucher"
 )
 
 // Webhook handles payment provider callbacks, including signature verification and settlement.
@@ -48,9 +49,11 @@ type Webhook struct {
 	store webhookStore
 }
 
-// VoucherSettler records voucher usage as part of order settlement.
+// VoucherSettler records voucher usage as part of order settlement, on the
+// settlement transaction's queries so a rollback also undoes the usage row and
+// the used_count increment.
 type VoucherSettler interface {
-	Settle(ctx context.Context, code string, orderID pgtype.UUID, userID pgtype.UUID, amount int64) error
+	SettleTx(ctx context.Context, q voucher.SettleQueries, code string, orderID pgtype.UUID, userID pgtype.UUID, amount int64) error
 }
 
 // webhookQueries is the slice of *dbgen.Queries the webhook runs inside its
@@ -70,6 +73,11 @@ type webhookQueries interface {
 	ReleaseVariantStock(ctx context.Context, arg dbgen.ReleaseVariantStockParams) error
 	ReleaseFlashSaleReservations(ctx context.Context, orderID pgtype.UUID) error
 	UpdateOrderStatus(ctx context.Context, arg dbgen.UpdateOrderStatusParams) error
+	// Voucher settlement (voucher.SettleQueries), locked last.
+	GetVoucherByCodeForUpdate(ctx context.Context, code string) (dbgen.Voucher, error)
+	GetVoucherUsageByOrder(ctx context.Context, arg dbgen.GetVoucherUsageByOrderParams) (dbgen.VoucherUsage, error)
+	InsertVoucherUsage(ctx context.Context, arg dbgen.InsertVoucherUsageParams) error
+	IncreaseVoucherUsedCount(ctx context.Context, id pgtype.UUID) error
 	InSavepoint(ctx context.Context, fn func(q webhookQueries) error) error
 }
 
@@ -163,6 +171,10 @@ func (t txWebhookQueries) InSavepoint(ctx context.Context, fn func(q webhookQuer
 }
 
 var _ webhookQueries = txWebhookQueries{}
+
+// webhookQueries carries the voucher settlement queries, so the settler runs
+// on the transaction.
+var _ voucher.SettleQueries = webhookQueries(nil)
 
 func (h Webhook) storeOrDefault() webhookStore {
 	if h.store != nil {
@@ -383,7 +395,10 @@ func (h Webhook) Handle(w http.ResponseWriter, r *http.Request) {
 // settleInTx runs the webhook's database work inside the settlement
 // transaction. Lock order, for every status, is the global one: the order's
 // reservations (FOR UPDATE ORDER BY id) first, then the latest payment row
-// (FOR UPDATE), then the order row (taken by the conditional status update).
+// (FOR UPDATE), then the order row (taken by the conditional status update),
+// then the voucher: reservations -> payment -> order -> voucher (the voucher
+// row is locked last; no other voucher writer holds reservation/payment/order
+// locks, see plan Context 1c).
 func (h Webhook) settleInTx(ctx context.Context, q webhookQueries, tenantID, orderID pgtype.UUID, result WebhookVerifyResult) (webhookOutcome, *webhookError) {
 	var out webhookOutcome
 	reservations, err := q.ListInventoryReservationsByOrderForUpdate(ctx, dbgen.ListInventoryReservationsByOrderForUpdateParams{TenantID: tenantID, OrderID: orderID})
@@ -552,7 +567,7 @@ func (h Webhook) settlePaid(ctx context.Context, q webhookQueries, tenantID pgty
 			if amount < 0 {
 				amount = 0
 			}
-			if err := h.Voucher.Settle(ctx, code, order.ID, order.UserID, amount); err != nil {
+			if err := h.Voucher.SettleTx(ctx, q, code, order.ID, order.UserID, amount); err != nil {
 				return whErr(http.StatusInternalServerError, "VOUCHER_SETTLEMENT_FAILED", err)
 			}
 		}
