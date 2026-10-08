@@ -2358,7 +2358,12 @@ paths:
     post:
       summary: Payment webhook receiver
       description: |
-        Payment provider callback that verifies the provider signature and updates the order payment status. Request body and signature header are provider-specific.
+        Payment provider callback. The signature is verified from the request body
+        (for Midtrans: `signature_key`, see `PaymentWebhookPayload`); no signature header
+        is read. A verified delivery updates the latest payment of the order inside one
+        transaction. `REFUNDED` is terminal: notifications for a payment already
+        `REFUNDED`, and provider refund notifications, are acknowledged with 204 and
+        change nothing (use `POST /api/v1/admin/payments/{id}/mark-refunded`).
       parameters:
         - name: provider
           in: path
@@ -2366,12 +2371,6 @@ paths:
           schema:
             type: string
           description: Payment provider key (e.g. midtrans, xendit)
-        - name: X-Signature
-          in: header
-          required: false
-          schema:
-            type: string
-          description: Provider-specific signature header (name varies by provider)
       requestBody:
         required: true
         content:
@@ -2379,18 +2378,40 @@ paths:
             schema:
               $ref: '#/components/schemas/PaymentWebhookPayload'
       responses:
-        '200':
-          description: Webhook processed
+        '204':
+          description: |
+            Webhook processed (no body). Also returned for ignored deliveries (payment
+            already `PAID` or `REFUNDED`, provider refund notifications). Refund-needed
+            outcome: when a payment settles for an order that is no longer payable
+            (cancelled, or no committable reservation), the payment is stored as `PAID`,
+            the order is left unchanged, and a `payment.refund_needed` event is emitted
+            (listed by `GET /api/v1/admin/payments/refund-needed`).
         '400':
-          description: Invalid body or order identifier
+          description: '`INVALID_BODY` | `WEBHOOK_INVALID` | `INVALID_ORDER_ID` | `AMOUNT_MISMATCH`'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
         '401':
-          description: Signature verification failed
+          description: '`INVALID_SIGNATURE`: signature verification failed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
         '404':
-          description: Provider not supported or payment not found
+          description: '`PROVIDER_NOT_SUPPORTED` | `PAYMENT_NOT_FOUND`'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
         '409':
-          description: Duplicate webhook or amount mismatch
+          description: '`REPLAY`: duplicate delivery'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
         '500':
-          description: Server error
+          description: Server error (the replay key is released so the provider retries)
   /api/v1/notifications:
     get:
       summary: List user notifications
@@ -5268,7 +5289,25 @@ components:
     PaymentWebhookPayload:
       type: object
       additionalProperties: true
-      description: Provider-specific payload. The example below is for Midtrans.
+      description: |
+        Provider-specific payload. The documented fields are the Midtrans ones;
+        `signature_key = SHA512(order_id + status_code + gross_amount + ServerKey)`.
+      properties:
+        order_id:
+          type: string
+          description: Order identifier sent when the intent was created
+        status_code:
+          type: string
+          example: '200'
+        gross_amount:
+          type: string
+          description: Amount as a decimal string; must equal the payment amount
+        signature_key:
+          type: string
+          description: SHA512(order_id + status_code + gross_amount + ServerKey), hex
+        transaction_status:
+          type: string
+          description: e.g. capture, settlement, pending, deny, cancel, expire, refund
       example:
         transaction_id: xxx
         order_id: ORD-20251207-001

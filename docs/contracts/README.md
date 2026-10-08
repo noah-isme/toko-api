@@ -1,8 +1,10 @@
 # Documentation API Contract - Toko API
 
-**Version:** 0.2.0  
+**Version:** 0.3.0  
 **Base URL:** `https://api.toko.com/api/v1` (production) | `http://localhost:8080/api/v1` (development)  
-**Last Updated:** 2026-08-07
+**Last Updated:** 2026-10-09
+
+`openapi.yaml` is the source of truth; where a contract document and the spec disagree, the spec wins.
 
 ## 📋 Table of Contents
 
