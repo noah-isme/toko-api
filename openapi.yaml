@@ -1188,8 +1188,12 @@ paths:
                   data:
                     $ref: '#/components/schemas/Cart'
     post:
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
       summary: Create a cart
       responses:
+        '409':
+          $ref: '#/components/responses/IdempotentReplay'
         '201':
           description: Created cart
           content:
@@ -1234,6 +1238,8 @@ paths:
           type: string
           format: uuid
     post:
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
       summary: Add an item to the cart
       requestBody:
         required: true
@@ -1242,6 +1248,8 @@ paths:
             schema:
               $ref: '#/components/schemas/AddCartItemRequest'
       responses:
+        '409':
+          $ref: '#/components/responses/IdempotentReplay'
         '200':
           description: The updated cart
           content:
@@ -1272,6 +1280,8 @@ paths:
           type: string
           format: uuid
     patch:
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
       summary: Change an item's quantity
       requestBody:
         required: true
@@ -1280,6 +1290,8 @@ paths:
             schema:
               $ref: '#/components/schemas/UpdateCartItemRequest'
       responses:
+        '409':
+          $ref: '#/components/responses/IdempotentReplay'
         '200':
           description: The updated cart
           content:
@@ -1290,8 +1302,12 @@ paths:
                   data:
                     $ref: '#/components/schemas/Cart'
     delete:
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
       summary: Remove an item from the cart
       responses:
+        '409':
+          $ref: '#/components/responses/IdempotentReplay'
         '200':
           description: The updated cart
           content:
@@ -1309,21 +1325,48 @@ paths:
                 $ref: '#/components/schemas/ApiError'
   /api/v1/carts/{id}/apply-voucher:
     post:
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
       summary: Apply voucher
+      responses:
+        '409':
+          $ref: '#/components/responses/IdempotentReplay'
   /api/v1/carts/{id}/voucher:
     delete:
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
       summary: Remove voucher
+      responses:
+        '409':
+          $ref: '#/components/responses/IdempotentReplay'
   /api/v1/carts/{id}/quote/shipping:
     post:
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
       summary: Shipping quote
+      responses:
+        '409':
+          $ref: '#/components/responses/IdempotentReplay'
   /api/v1/carts/{id}/quote/tax:
     post:
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
       summary: Tax quote
+      responses:
+        '409':
+          $ref: '#/components/responses/IdempotentReplay'
   /api/v1/carts/merge:
     post:
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
       summary: Merge guest cart into user cart
+      responses:
+        '409':
+          $ref: '#/components/responses/IdempotentReplay'
   /api/v1/checkout:
     post:
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
       summary: Create order (pending payment)
       description: |
         Creates an order from the user's cart, resolves the shipping address by ID,
@@ -1338,6 +1381,8 @@ paths:
             schema:
               $ref: '#/components/schemas/CheckoutRequest'
       responses:
+        '409':
+          $ref: '#/components/responses/IdempotentReplay'
         '201':
           description: Order created
           content:
@@ -1355,6 +1400,8 @@ paths:
           description: Address not found, cart empty, or tenant missing
   /api/v1/checkout/draft:
     post:
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
       summary: Preview checkout totals before creating an order
       security:
         - bearerAuth: []
@@ -1365,6 +1412,8 @@ paths:
             schema:
               $ref: '#/components/schemas/CheckoutRequest'
       responses:
+        '409':
+          $ref: '#/components/responses/IdempotentReplay'
         '201': { description: Checkout draft }
         '400': { description: Invalid checkout draft }
         '401': { description: Authentication required }
@@ -2166,7 +2215,11 @@ paths:
       responses: { '200': { description: Campaign status updated } }
   /api/v1/payments/intent:
     post:
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
       summary: Create or reuse a payment intent
+      description: |
+        Intent creation is serialised per order with a Redis lock (`lock:payment-intent:<tenant>:<orderId>`): concurrent calls for the same order wait for the first one and then reuse its `PENDING` intent instead of creating a second one. If the lock store (Redis) is unavailable the call proceeds without the lock (fail open, the behaviour before the lock existed); this is logged and counted in `toko_lock_fail_open_total{scope="payment_intent"}`.
       security:
         - bearerAuth: []
       requestBody:
@@ -2195,7 +2248,8 @@ paths:
           description: Order not found
         '409':
           description: |
-            The order cannot take a payment. `RESERVATION_EXPIRED`: the stock reservation has expired; stock is released and the order is cancelled. `ORDER_NOT_PAYABLE`: the order is not `PENDING_PAYMENT` (or is already paid).
+            The order cannot take a payment now. `RESERVATION_EXPIRED`: the stock reservation has expired; stock is released and the order is cancelled. `ORDER_NOT_PAYABLE`: the order is not `PENDING_PAYMENT` (or is already paid). `INTENT_IN_PROGRESS`: another request is creating the intent for this order and did not finish within about 20 seconds; retry after a few seconds (the retry reuses the intent that request created).
+            `IDEMPOTENT_REPLAY`: a request with the same `Idempotency-Key` is still in flight or already succeeded (see the `Idempotency-Key` parameter).
           content:
             application/json:
               schema:
@@ -3169,6 +3223,22 @@ paths:
       responses: { '200': { description: Tenant onboarding saved } }
 
 components:
+  parameters:
+    IdempotencyKey:
+      in: header
+      name: Idempotency-Key
+      required: false
+      description: |
+        Optional client-generated key (for example `payment-intent:<orderId>:<uuid>`). The same key while the first request is still in flight, or after it succeeded (status < 400), returns `409 IDEMPOTENT_REPLAY`. A non-2xx response releases the key so a retry with the same key reaches the handler again. The key is kept for `IDEMPOTENCY_TTL_SEC` (default 600 s). If the idempotency store (Redis) is unavailable the request is served without idempotency rather than failing. On `POST /checkout`, a commit that succeeded server-side but was reported to the client as an error (connection drop or post-commit failure) releases the key, so a retry may create a second order, exactly as a retry without a key does.
+      schema:
+        type: string
+  responses:
+    IdempotentReplay:
+      description: '`IDEMPOTENT_REPLAY`: a request with the same `Idempotency-Key` is still in flight or already succeeded.'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
   securitySchemes:
     bearerAuth:
       type: http

@@ -40,6 +40,7 @@ import (
 	"github.com/noah-isme/backend-toko/internal/events"
 	"github.com/noah-isme/backend-toko/internal/favorites"
 	"github.com/noah-isme/backend-toko/internal/health"
+	"github.com/noah-isme/backend-toko/internal/lock"
 	"github.com/noah-isme/backend-toko/internal/loyalty"
 	"github.com/noah-isme/backend-toko/internal/newsletter"
 	"github.com/noah-isme/backend-toko/internal/notifications"
@@ -268,7 +269,7 @@ func main() {
 	addressService := user.NewService(pool)
 	addressHandler := &user.Handler{Service: addressService}
 
-	idem := common.Idem{R: redisClient, TTL: cfg.IdempotencyTTL}
+	idem := common.Idem{R: redisClient, TTL: cfg.IdempotencyTTL, Logger: &logger, OnFailOpen: obs.IncIdempotencyFailOpen}
 
 	// The schema's source of truth for the default tenant is the row with
 	// slug='default' (seeded by migration 000018 with a generated UUID), so
@@ -437,6 +438,8 @@ func main() {
 		CallbackBaseURL: cfg.PaymentCallbackBaseURL,
 		Pool:            pool,
 		Logger:          &logger,
+		Locker:          &lock.Locker{R: redisClient, RetryBackoff: cfg.LockRetryBackoff},
+		LockTTL:         cfg.LockTTL,
 	}
 	paymentHandler := &payment.Handler{Svc: paymentSvc, Q: queries, Pool: pool, BankName: cfg.PaymentBankName, BankAccountName: cfg.PaymentBankAccountName, BankAccountNumber: cfg.PaymentBankAccountNumber, QRURL: cfg.PaymentQRURL}
 

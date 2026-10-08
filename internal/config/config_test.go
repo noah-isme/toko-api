@@ -3,6 +3,7 @@ package config
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func setProductionEnv(t *testing.T) {
@@ -162,5 +163,31 @@ func TestLoadReadsShippingWebhookSecret(t *testing.T) {
 	}
 	if cfg.ShippingWebhookSecret != "courier-secret" {
 		t.Fatalf("ShippingWebhookSecret = %q, want courier-secret", cfg.ShippingWebhookSecret)
+	}
+}
+
+func TestLoadLockTTLFallsBackWhenZero(t *testing.T) {
+	t.Setenv("APP_ENV", "development")
+	t.Setenv("DATABASE_URL", "postgres://user:pass@localhost:5432/toko")
+	t.Setenv("REDIS_URL", "redis://localhost:6379")
+	t.Setenv("JWT_SECRET", "development-secret")
+
+	for _, raw := range []string{"0", ""} {
+		t.Setenv("LOCK_TTL_SEC", raw)
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if cfg.LockTTL != 45*time.Second {
+			t.Fatalf("LOCK_TTL_SEC=%q: LockTTL = %s, want 45s", raw, cfg.LockTTL)
+		}
+	}
+	t.Setenv("LOCK_TTL_SEC", "10")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.LockTTL != 10*time.Second {
+		t.Fatalf("LockTTL = %s, want 10s", cfg.LockTTL)
 	}
 }

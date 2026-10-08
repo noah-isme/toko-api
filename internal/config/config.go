@@ -277,6 +277,11 @@ func Load() (*Config, error) {
 	}
 	cfg.ShippingProvider = resolveShippingProvider(cfg.AppEnv, cfg.ShippingProvider, cfg.RajaOngkirAPIKey)
 
+	// LOCK_TTL_SEC=0 parses as 0, which Locker treats as "pick a default";
+	// keep the documented 45 s instead of a silent 30 s.
+	if cfg.LockTTL <= 0 {
+		cfg.LockTTL = 45 * time.Second
+	}
 	if cfg.VoucherMaxStack < 1 {
 		cfg.VoucherMaxStack = 1
 	}

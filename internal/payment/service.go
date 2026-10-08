@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -16,10 +17,12 @@ import (
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/noah-isme/backend-toko/internal/cart"
 	"github.com/noah-isme/backend-toko/internal/common"
 	dbgen "github.com/noah-isme/backend-toko/internal/db/gen"
+	"github.com/noah-isme/backend-toko/internal/lock"
 	"github.com/noah-isme/backend-toko/internal/obs"
 	"github.com/noah-isme/backend-toko/internal/tenant"
 )
@@ -35,6 +38,16 @@ type Service struct {
 	Pool *pgxpool.Pool
 	// Logger is optional; nil disables payment warnings.
 	Logger *zerolog.Logger
+	// Locker serialises CreateIntent per order. Nil runs without the lock and
+	// warns once (unit tests only).
+	Locker *lock.Locker
+	// LockTTL is the per-order lock's expiry; <= 0 means 45 s.
+	LockTTL time.Duration
+	// LockAcquireTimeout bounds the wait for the per-order lock; <= 0 means
+	// 20 s (provider timeout 15 s + 5 s).
+	LockAcquireTimeout time.Duration
+
+	nilLockerWarn sync.Once
 }
 
 func tenantFromContext(ctx context.Context) (pgtype.UUID, bool) {
@@ -49,7 +62,36 @@ func tenantFromContext(ctx context.Context) (pgtype.UUID, bool) {
 	return id, true
 }
 
+// defaultIntentLockAcquireTimeout bounds how long CreateIntent waits for the
+// per-order lock: the provider HTTP timeout (15 s) plus a 5 s margin.
+const defaultIntentLockAcquireTimeout = 20 * time.Second
+
+// defaultIntentLockTTL matches the LOCK_TTL_SEC default.
+const defaultIntentLockTTL = 45 * time.Second
+
+// intentLockKey is the Redis key that serialises intent creation per order.
+func intentLockKey(tenantUUID, orderUUID pgtype.UUID) string {
+	return "lock:payment-intent:" + cart.UUIDString(tenantUUID) + ":" + cart.UUIDString(orderUUID)
+}
+
+func errIntentInProgress() *common.AppError {
+	return common.NewAppError("INTENT_IN_PROGRESS", "pembayaran untuk pesanan ini sedang diproses; coba lagi beberapa detik lagi", http.StatusConflict, nil)
+}
+
+// intentMetrics carries the labels CreateIntent reports once it returns.
+type intentMetrics struct {
+	provider string
+	result   string
+}
+
 // CreateIntent creates (or reuses) a payment intent for the provided order.
+//
+// Everything from the order reload to the payment insert runs under a
+// per-order Redis lock so two concurrent calls cannot both create an intent.
+// A caller that cannot get the lock within LockAcquireTimeout (another live
+// request holds it) receives 409 INTENT_IN_PROGRESS. When the lock store
+// itself fails the call proceeds without the lock (fail open: the behaviour
+// before the lock existed) and the fail-open counter is incremented.
 func (s *Service) CreateIntent(ctx context.Context, orderID string, amount int64, channel string, cbBase string) (dbgen.Payment, error) {
 	var zero dbgen.Payment
 	if s == nil || s.Q == nil || s.Provider == nil {
@@ -59,39 +101,143 @@ func (s *Service) CreateIntent(ctx context.Context, orderID string, amount int64
 	defer span.End()
 
 	start := time.Now()
-	providerName := inferProviderName(s.Provider)
 	channelLabel := normaliseLabel(channel)
-	result := "error"
+	m := intentMetrics{provider: inferProviderName(s.Provider), result: "error"}
 	defer func() {
 		span.SetAttributes(
-			attribute.String("payment.provider", providerName),
+			attribute.String("payment.provider", m.provider),
 			attribute.String("payment.channel", channelLabel),
 			attribute.Float64("payment.intent.duration_ms", obs.DurationMillis(time.Since(start))),
-			attribute.String("payment.intent.result", result),
+			attribute.String("payment.intent.result", m.result),
 		)
 		if obs.PaymentIntentTotal != nil {
-			obs.PaymentIntentTotal.WithLabelValues(providerName, channelLabel, result).Inc()
+			obs.PaymentIntentTotal.WithLabelValues(m.provider, channelLabel, m.result).Inc()
 		}
 	}()
 	if cbBase == "" {
 		cbBase = s.CallbackBaseURL
-	}
-	ttl := s.IntentTTL
-	if ttl <= 0 {
-		ttl = 15 * time.Minute
 	}
 	orderUUID, err := cart.ToUUID(orderID)
 	if err != nil {
 		return zero, fmt.Errorf("invalid order id: %w", err)
 	}
 	span.SetAttributes(attribute.String("order.id", orderID))
+	// Never trust order.TenantID alone: the caller's tenant must own the order.
+	tenantUUID, ok := tenantFromContext(ctx)
+	if !ok {
+		return zero, common.NewAppError("NOT_FOUND", "order not found", http.StatusNotFound, nil)
+	}
+
+	run := func() (dbgen.Payment, error) {
+		return s.createIntentLocked(ctx, tenantUUID, orderUUID, orderID, amount, channel, cbBase, span, &m)
+	}
+	if s.Locker == nil {
+		s.nilLockerWarn.Do(func() {
+			if s.Logger != nil {
+				s.Logger.Warn().Msg("payment: no locker configured; intent creation is not serialised per order")
+			}
+		})
+		return run()
+	}
+
+	acquireTimeout := s.LockAcquireTimeout
+	if acquireTimeout <= 0 {
+		acquireTimeout = defaultIntentLockAcquireTimeout
+	}
+	lockTTL := s.LockTTL
+	if lockTTL <= 0 {
+		lockTTL = defaultIntentLockTTL
+	}
+	release, outcome, lockErr := s.acquireIntentLock(ctx, intentLockKey(tenantUUID, orderUUID), lockTTL, acquireTimeout)
+	switch {
+	case outcome == lockAcquired:
+		defer release()
+		// Runs on the request context: the acquisition deadline must not cut
+		// the provider call short.
+		return run()
+	case ctx.Err() != nil:
+		// The client went away while waiting for the lock.
+		return zero, ctx.Err()
+	case outcome == lockHeld:
+		// Another live request held the lock for the whole acquisition window.
+		m.result = "in_progress"
+		return zero, errIntentInProgress()
+	default:
+		if s.Logger != nil {
+			s.Logger.Warn().Err(lockErr).Str("orderId", orderID).
+				Msg("payment: intent lock unavailable; creating intent without the per-order lock (fail open)")
+		}
+		obs.IncLockFailOpen(obs.LockScopePaymentIntent)
+		return run()
+	}
+}
+
+type intentLockOutcome int
+
+const (
+	lockUnavailable intentLockOutcome = iota // the lock store failed
+	lockAcquired
+	lockHeld // another holder kept the lock until the acquisition timeout
+)
+
+// intentLockAttemptTimeout bounds one SetNX. go-redis re-dials an unreachable
+// server until the context ends, so without a per-attempt bound a Redis outage
+// would look like a lock held for the whole acquisition window (409) instead of
+// a store failure (fail open).
+const intentLockAttemptTimeout = 2 * time.Second
+
+// acquireIntentLock polls Locker.TryLock until it gets the lock, the
+// acquisition timeout passes while another holder has it (lockHeld), or the
+// lock store returns an error (lockUnavailable). It does not use
+// Locker.WithLock because that cannot tell "held by someone else" apart from
+// "Redis unreachable" once the context deadline is reached.
+func (s *Service) acquireIntentLock(ctx context.Context, key string, ttl, timeout time.Duration) (func(), intentLockOutcome, error) {
+	acquireCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	backoff := s.Locker.RetryBackoff
+	if backoff <= 0 {
+		backoff = 50 * time.Millisecond
+	}
+	held := false
+	for {
+		attemptCtx, attemptCancel := context.WithTimeout(acquireCtx, intentLockAttemptTimeout)
+		release, ok, err := s.Locker.TryLock(attemptCtx, key, ttl)
+		attemptCancel()
+		if err != nil {
+			if held && acquireCtx.Err() != nil {
+				return nil, lockHeld, nil
+			}
+			return nil, lockUnavailable, err
+		}
+		if ok {
+			return release, lockAcquired, nil
+		}
+		held = true
+		timer := time.NewTimer(backoff)
+		select {
+		case <-acquireCtx.Done():
+			timer.Stop()
+			return nil, lockHeld, nil
+		case <-timer.C:
+		}
+	}
+}
+
+// createIntentLocked loads the order, checks tenant, status and amount, runs
+// the payable guard, reuses a live PENDING intent or asks the provider for a
+// new one and inserts it. CreateIntent calls it while holding the per-order
+// lock (or without it when the lock store fails).
+func (s *Service) createIntentLocked(ctx context.Context, tenantUUID, orderUUID pgtype.UUID, orderID string, amount int64, channel, cbBase string, span trace.Span, m *intentMetrics) (dbgen.Payment, error) {
+	var zero dbgen.Payment
+	ttl := s.IntentTTL
+	if ttl <= 0 {
+		ttl = 15 * time.Minute
+	}
 	order, err := s.Q.GetOrderByID(ctx, orderUUID)
 	if err != nil {
 		return zero, err
 	}
-	// Never trust order.TenantID alone: the caller's tenant must own the order.
-	tenantUUID, ok := tenantFromContext(ctx)
-	if !ok || !cart.UUIDEqual(tenantUUID, order.TenantID) {
+	if !cart.UUIDEqual(tenantUUID, order.TenantID) {
 		return zero, common.NewAppError("NOT_FOUND", "order not found", http.StatusNotFound, nil)
 	}
 	if order.Status != dbgen.OrderStatusPENDINGPAYMENT {
@@ -122,9 +268,9 @@ func (s *Service) CreateIntent(ctx context.Context, orderID string, amount int64
 		if existing.Status == dbgen.PaymentStatusPENDING {
 			if !existing.ExpiresAt.Valid || existing.ExpiresAt.Time.After(time.Now()) {
 				if existing.Provider.Valid {
-					providerName = normaliseLabel(existing.Provider.String)
+					m.provider = normaliseLabel(existing.Provider.String)
 				}
-				result = "reused"
+				m.result = "reused"
 				return dbgen.Payment{
 					ID:              existing.ID,
 					OrderID:         existing.OrderID,
@@ -158,12 +304,13 @@ func (s *Service) CreateIntent(ctx context.Context, orderID string, amount int64
 		span.RecordError(err)
 		return zero, err
 	}
-	providerName = resp.Provider
+	providerName := resp.Provider
 	if providerName == "" {
 		providerName = inferProviderName(s.Provider)
 	}
 	providerName = normaliseLabel(providerName)
-	result = "success"
+	m.provider = providerName
+	m.result = "success"
 	payload := toJSON(map[string]any{
 		"request":  req,
 		"response": resp,

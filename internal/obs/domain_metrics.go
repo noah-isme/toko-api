@@ -24,6 +24,12 @@ var (
 	WebhookDispatchAttempts prometheus.Counter
 	// WebhookDispatchDLQ counts deliveries moved to dead-letter queue.
 	WebhookDispatchDLQ prometheus.Counter
+	// LockFailOpenTotal counts operations that ran without their distributed
+	// lock because the lock store (Redis) failed.
+	LockFailOpenTotal *prometheus.CounterVec
+	// IdempotencyFailOpenTotal counts requests served without an idempotency
+	// key because the idempotency store (Redis) failed.
+	IdempotencyFailOpenTotal prometheus.Counter
 )
 
 // MustRegisterDomainMetrics initialises and registers domain-specific Prometheus collectors.
@@ -68,6 +74,16 @@ func MustRegisterDomainMetrics(namespace string, reg prometheus.Registerer) {
 			Name:      "webhook_dispatch_dlq_total",
 			Help:      "Number of webhook deliveries moved to the dead-letter queue.",
 		})
+		LockFailOpenTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: namespace,
+			Name:      "lock_fail_open_total",
+			Help:      "Operations that ran without their distributed lock because the lock store failed.",
+		}, []string{"scope"})
+		IdempotencyFailOpenTotal = prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: namespace,
+			Name:      "idempotency_fail_open_total",
+			Help:      "Requests served without an idempotency key because the idempotency store failed.",
+		})
 
 		mustRegisterCollector(reg, PaymentIntentTotal, func(existing prometheus.Collector) {
 			if v, ok := existing.(*prometheus.CounterVec); ok {
@@ -104,7 +120,39 @@ func MustRegisterDomainMetrics(namespace string, reg prometheus.Registerer) {
 				WebhookDispatchDLQ = v
 			}
 		})
+		mustRegisterCollector(reg, LockFailOpenTotal, func(existing prometheus.Collector) {
+			if v, ok := existing.(*prometheus.CounterVec); ok {
+				LockFailOpenTotal = v
+			}
+		})
+		mustRegisterCollector(reg, IdempotencyFailOpenTotal, func(existing prometheus.Collector) {
+			if v, ok := existing.(prometheus.Counter); ok {
+				IdempotencyFailOpenTotal = v
+			}
+		})
+		// Pre-initialise the known scope so the first fail-open event shows up
+		// as a non-zero increase() instead of a series appearing at 1.
+		LockFailOpenTotal.WithLabelValues(LockScopePaymentIntent)
 	})
+}
+
+// LockScopePaymentIntent labels lock fail-open events of payment intent creation.
+const LockScopePaymentIntent = "payment_intent"
+
+// IncLockFailOpen records that scope ran without its lock. It is a no-op until
+// MustRegisterDomainMetrics has run.
+func IncLockFailOpen(scope string) {
+	if LockFailOpenTotal != nil {
+		LockFailOpenTotal.WithLabelValues(scope).Inc()
+	}
+}
+
+// IncIdempotencyFailOpen records a request served without an idempotency key.
+// It is a no-op until MustRegisterDomainMetrics has run.
+func IncIdempotencyFailOpen() {
+	if IdempotencyFailOpenTotal != nil {
+		IdempotencyFailOpenTotal.Inc()
+	}
 }
 
 func mustRegisterCollector(reg prometheus.Registerer, collector prometheus.Collector, reuse func(prometheus.Collector)) {

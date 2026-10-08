@@ -21,6 +21,11 @@ Authorization: Bearer <token>
 
 - `orderId` is required and must be a valid order belonging to the authenticated user.
 - `channel` is optional and is passed to the configured payment provider.
+- `Idempotency-Key` (header) is optional. Recommended value: `payment-intent:<orderId>:<uuid>`, stable while one attempt is in flight and regenerated for the next attempt.
+- Same key while the first request is still in flight, or after it succeeded (status < 400): `409 IDEMPOTENT_REPLAY` (`{"error":{"code":"IDEMPOTENT_REPLAY","message":"duplicate request"}}`); the handler does not run again. The key is kept for `IDEMPOTENCY_TTL_SEC` (default 600 s).
+- A non-2xx response (or a server panic) releases the key, so a retry with the same key reaches the handler again.
+- If the idempotency store (Redis) is unavailable the request is served **without** idempotency rather than failing (fail open; logged and counted in `toko_idempotency_fail_open_total`).
+- The server key is the hash of the header value only (not scoped to user, tenant or path), so clients must make keys unique, e.g. `<purpose>:<resourceId>:<uuid>`.
 
 **Response:** `200 OK`
 
@@ -49,14 +54,18 @@ Authorization: Bearer <token>
 }
 ```
 
-Common error codes: `UNAUTHORIZED`, `BAD_REQUEST`, `NOT_FOUND`, `INTENT_FAILED`, `RESERVATION_EXPIRED`, `ORDER_NOT_PAYABLE`.
+Common error codes: `UNAUTHORIZED`, `BAD_REQUEST`, `NOT_FOUND`, `INTENT_FAILED`, `RESERVATION_EXPIRED`, `ORDER_NOT_PAYABLE`, `INTENT_IN_PROGRESS`, `IDEMPOTENT_REPLAY`.
 
-Before creating or reusing an intent the backend checks that the order can still take a payment. Two conflicts are returned as `409 Conflict` (same `error` envelope):
+Before creating or reusing an intent the backend checks that the order can still take a payment. These conflicts are returned as `409 Conflict` (same `error` envelope):
 
 | HTTP | Code | Meaning |
 |------|------|---------|
 | 409 | `RESERVATION_EXPIRED` | The order's stock reservation has expired. The stock is released, pending payments are marked `EXPIRED` and the order is cancelled; the customer must order again. |
 | 409 | `ORDER_NOT_PAYABLE` | The order is not `pending_payment` (for example already paid or cancelled), or all its reservations are already committed. No changes are made. |
+| 409 | `IDEMPOTENT_REPLAY` | A request with the same `Idempotency-Key` is still in flight or already succeeded. The handler did not run; an intent created by the first request is still valid. |
+| 409 | `INTENT_IN_PROGRESS` | Another request is creating the intent for this order and did not finish within the lock wait (about 20 s). No changes are made; retry after a few seconds (the retry reuses that request's intent). |
+
+**Concurrency.** Everything from the order reload to the payment insert runs under a per-order Redis lock (`lock:payment-intent:<tenant>:<orderId>`, TTL `LOCK_TTL_SEC`, default 45 s; wait up to 20 s = provider timeout 15 s + 5 s). Two concurrent calls for the same order therefore produce one `PENDING` payment: the second waits and reuses it. If Redis itself fails, the call proceeds **without** the lock (fail open: the behaviour before the lock existed, so a Redis outage never blocks checkout); the API logs a warning and increments `toko_lock_fail_open_total{scope="payment_intent"}`.
 
 The provider intent's expiry is capped at the remaining life of the order's live stock reservation (minimum 1 minute), so a customer cannot pay after the stock has been released. For Midtrans the cap is sent to Snap as an `expiry` object (`unit: minute`).
 

@@ -108,3 +108,17 @@ Status values are returned in **lowercase** (e.g. `pending_payment`, not `PENDIN
 | 500 | `INTERNAL` | `shippingAddressId` does not exist or belongs to another user |
 | 500 | `INTERNAL` | Cart is empty or does not belong to the user |
 | 500 | `INTERNAL` | Tenant context missing |
+
+### Idempotency-Key
+
+`POST /api/v1/checkout` and `POST /api/v1/checkout/draft` accept an optional `Idempotency-Key` request header (also accepted on `POST /payments/intent` and the cart write routes):
+
+- Same key while the first request is still in flight, or after it succeeded (status < 400): `409 IDEMPOTENT_REPLAY` (`{"error":{"code":"IDEMPOTENT_REPLAY","message":"duplicate request"}}`); the handler does not run again. The key is kept for `IDEMPOTENCY_TTL_SEC` (default 600 s).
+- A non-2xx response (or a server panic) releases the key, so a retry with the same key reaches the handler again.
+- If the idempotency store (Redis) is unavailable the request is served **without** idempotency rather than failing (fail open; logged and counted in `toko_idempotency_fail_open_total`).
+- The server key is the hash of the header value only (not scoped to user, tenant or path), so clients must make keys unique, e.g. `<purpose>:<resourceId>:<uuid>`.
+- **Known gap on `POST /checkout`:** if the order commit succeeded server-side but the client observed an error (connection drop, or a post-commit failure reported as 5xx), the key is released, so a retry with the same key may create a second order, exactly as a retry without a key does today.
+
+| HTTP | Code | Description |
+|------|------|-------------|
+| 409 | `IDEMPOTENT_REPLAY` | A request with the same `Idempotency-Key` is still in flight or already succeeded |
