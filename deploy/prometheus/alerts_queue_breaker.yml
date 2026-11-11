@@ -26,7 +26,7 @@ groups:
           summary: "DLQ size critical"
           description: "Queue DLQ contains over 200 items; investigate stalled workers or downstream outages."
       - alert: BreakerOpenTooLong
-        expr: max_over_time(breaker_state==1[15m]) > 0
+        expr: max_over_time((breaker_state == 1)[15m:]) > 0
         for: 15m
         labels:
           severity: warning

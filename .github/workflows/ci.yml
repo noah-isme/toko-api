@@ -2,6 +2,9 @@ name: Go CI
 
 on: [push, pull_request]
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -13,6 +16,45 @@ jobs:
       - run: go mod tidy
       - run: go build ./...
       - run: go test ./... -v
+
+  integration:
+    # Runs the integration-tagged tests (DB and Redis backed) that the plain
+    # `go test` in the build job skips.
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/toko?sslmode=disable
+      REDIS_URL: redis://localhost:6379
+      JWT_SECRET: ci
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: toko
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d toko"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go run ./cmd/migrate up
+      - run: go vet -tags integration ./...
+      - run: go test -tags integration ./... -count=1
 
   image:
     # The Dockerfile is the deploy path; nothing else here exercises it, which is

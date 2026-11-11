@@ -41,6 +41,7 @@ import (
 	"github.com/noah-isme/backend-toko/internal/favorites"
 	"github.com/noah-isme/backend-toko/internal/health"
 	"github.com/noah-isme/backend-toko/internal/invoice"
+	"github.com/noah-isme/backend-toko/internal/lock"
 	"github.com/noah-isme/backend-toko/internal/loyalty"
 	"github.com/noah-isme/backend-toko/internal/newsletter"
 	"github.com/noah-isme/backend-toko/internal/notifications"
@@ -77,6 +78,12 @@ func main() {
 	zerolog.DefaultContextLogger = &logger
 	if strings.EqualFold(strings.TrimSpace(cfg.AppEnv), "development") && cfg.ShippingProvider == "rajaongkir-mock" {
 		logger.Warn().Msg("shipping provider is using deterministic mock rates in development")
+	}
+	if cfg.ShippingWebhookSecret == "" {
+		// Logged in development too: APP_ENV defaults to development, so a
+		// deploy that forgets APP_ENV would otherwise accept unauthenticated
+		// courier calls silently.
+		logger.Warn().Msg("SHIPPING_WEBHOOK_SECRET is not set: courier webhooks are rejected outside development")
 	}
 
 	metricsNamespace := envOrDefault("OBS_METRICS_NAMESPACE", "toko")
@@ -267,7 +274,7 @@ func main() {
 	addressService := user.NewService(pool)
 	addressHandler := &user.Handler{Service: addressService}
 
-	idem := common.Idem{R: redisClient, TTL: cfg.IdempotencyTTL}
+	idem := common.Idem{R: redisClient, TTL: cfg.IdempotencyTTL, Logger: &logger, OnFailOpen: obs.IncIdempotencyFailOpen}
 
 	// The schema's source of truth for the default tenant is the row with
 	// slug='default' (seeded by migration 000018 with a generated UUID), so
@@ -437,7 +444,7 @@ func main() {
 	invoiceHandler := &invoice.Handler{Svc: &invoice.Service{Q: queries, Pool: pool, Renderer: invoice.NewRenderer()}}
 
 	orderHandler := &order.Handler{Q: queries, Pool: pool, Alerts: alertsRunner}
-	orderAdmin := &order.AdminHandler{Q: queries}
+	orderAdmin := &order.AdminHandler{Q: queries, Pool: pool, Events: bus}
 	notifyAdmin := &notify.AdminHandler{Store: notifyStore, Disp: dispatcher}
 	queueAdmin := &queue.AdminHandler{
 		Store:             queue.NewStore(pool),
@@ -469,7 +476,14 @@ func main() {
 		Events:                 bus,
 	}
 	shipHandler := &shipping.Handler{Svc: shipSvc, Q: queries}
-	shipWebhook := shipping.Webhook{Svc: shipSvc, Replay: redisClient, ReplayTTL: cfg.ShippingTrackReplayTTL}
+	shipWebhook := shipping.Webhook{
+		Svc:       shipSvc,
+		Replay:    redisClient,
+		ReplayTTL: cfg.ShippingTrackReplayTTL,
+		Secret:    cfg.ShippingWebhookSecret,
+		AppEnv:    cfg.AppEnv,
+		Logger:    &logger,
+	}
 	switch cfg.ShippingProvider {
 	case "rajaongkir", "":
 		cartHandler.ShippingClient = shipping.RajaOngkirClient{APIKey: cfg.RajaOngkirAPIKey, BaseURL: cfg.RajaOngkirBaseURL}
@@ -491,8 +505,21 @@ func main() {
 		"stub": payment.Midtrans{Stub: true, Sandbox: true},
 	}
 	activeProvider := providers[cfg.PaymentProvider]
-	if activeProvider == nil {
+	providerKey := cfg.PaymentProvider
+	fellBack := activeProvider == nil
+	if fellBack {
 		activeProvider = providers["midtrans"]
+		providerKey = "midtrans"
+	}
+	// One startup warning when the active provider cannot create intents.
+	switch {
+	case fellBack:
+		logger.Warn().Str("paymentProvider", cfg.PaymentProvider).
+			Msg("unrecognised PAYMENT_PROVIDER, falling back to midtrans: set MIDTRANS_SERVER_KEY (or PAYMENT_PROVIDER=xendit with XENDIT_SECRET_KEY), or PAYMENT_PROVIDER=stub for local development; without a key POST /checkout still creates orders but payment intents fail")
+	case providerKey == "midtrans" && strings.TrimSpace(cfg.MidtransServerKey) == "":
+		logger.Warn().Msg("payment provider midtrans has no MIDTRANS_SERVER_KEY: set MIDTRANS_SERVER_KEY, or PAYMENT_PROVIDER=stub for local development; without a key POST /checkout still creates orders but payment intents fail")
+	case providerKey == "xendit" && strings.TrimSpace(cfg.XenditSecretKey) == "":
+		logger.Warn().Msg("payment provider xendit has no XENDIT_SECRET_KEY: set XENDIT_SECRET_KEY, or PAYMENT_PROVIDER=stub for local development; without a key POST /checkout still creates orders but payment intents fail")
 	}
 	paymentSvc := &payment.Service{
 		Q:               queries,
@@ -500,6 +527,9 @@ func main() {
 		Provider:        activeProvider,
 		IntentTTL:       cfg.PaymentIntentTTL,
 		CallbackBaseURL: cfg.PaymentCallbackBaseURL,
+		Logger:          &logger,
+		Locker:          &lock.Locker{R: redisClient, RetryBackoff: cfg.LockRetryBackoff},
+		LockTTL:         cfg.LockTTL,
 	}
 	paymentHandler := &payment.Handler{Svc: paymentSvc, Q: queries, Pool: pool, BankName: cfg.PaymentBankName, BankAccountName: cfg.PaymentBankAccountName, BankAccountNumber: cfg.PaymentBankAccountNumber, QRURL: cfg.PaymentQRURL}
 
@@ -512,6 +542,7 @@ func main() {
 		Currency:                cfg.CurrencyCode,
 		Events:                  bus,
 		InventoryReservationTTL: cfg.PaymentIntentTTL,
+		Logger:                  &logger,
 	}
 	checkoutHandler := &checkout.Handler{Svc: checkoutSvc}
 
@@ -534,7 +565,7 @@ func main() {
 	webhookHandler.Analytics = analyticsSvc
 	analyticsHandler := &analytics.Handler{Svc: analyticsSvc}
 
-	adminOrders := &admin.OrdersHandler{Q: queries}
+	adminOrders := &admin.OrdersHandler{Q: queries, Pool: pool}
 	adminAnalytics := &admin.AnalyticsHandler{Q: queries}
 	adminReports := &admin.ReportsHandler{Q: queries}
 	staffHandler := &rbac.StaffHandler{Pool: pool, Q: queries}
@@ -923,6 +954,14 @@ func main() {
 			Audit:          auditRecorder.Middleware(audit.HTTPConfig{ResourceType: "admin"}),
 			AnalyticsAudit: auditRecorder.Middleware(audit.HTTPConfig{ResourceType: "analytics"}),
 			Idempotency:    idem.Middleware,
+			// The carrier lets the route's own audit entry carry the tenant,
+			// order and amount (audit_logs has no tenant_id column).
+			MarkRefundedAudit: chi.Chain(admin.RefundAuditCarrier, auditRecorder.Middleware(audit.HTTPConfig{
+				Action:          "payment.mark_refunded",
+				ResourceType:    "payment",
+				ResourceIDParam: "id",
+				MetadataFunc:    admin.MarkRefundedAuditMetadata,
+			})).Handler,
 			Vouchers:       voucherHandler,
 			Campaigns:      campaignHandler,
 			Shipping:       shipHandler,

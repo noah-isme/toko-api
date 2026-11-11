@@ -2,6 +2,13 @@
 
 > **Last Updated:** 2026-08-07
 
+**Idempotency-Key.** The cart write routes (`POST /carts`, `POST /carts/{cartId}/items`, `PATCH`/`DELETE /carts/{cartId}/items/{itemId}`, `POST /carts/{cartId}/apply-voucher`, `DELETE /carts/{cartId}/voucher`, `POST /carts/{cartId}/quote/shipping`, `POST /carts/{cartId}/quote/tax`, `POST /carts/merge`) accept an optional `Idempotency-Key` header:
+
+- Same key while the first request is still in flight, or after it succeeded (status < 400): `409 IDEMPOTENT_REPLAY` (`{"error":{"code":"IDEMPOTENT_REPLAY","message":"duplicate request"}}`); the handler does not run again. The key is kept for `IDEMPOTENCY_TTL_SEC` (default 600 s).
+- A non-2xx response (or a server panic) releases the key, so a retry with the same key reaches the handler again.
+- If the idempotency store (Redis) is unavailable the request is served **without** idempotency rather than failing (fail open; logged and counted in `toko_idempotency_fail_open_total`).
+- The server key is the hash of the header value only (not scoped to user, tenant or path), so clients must make keys unique, e.g. `<purpose>:<resourceId>:<uuid>`.
+
 ## 3.1 Create Cart (Guest)
 
 ```http
@@ -157,7 +164,7 @@ Content-Type: application/json
 - `VOUCHER_INVALID`: Voucher tidak ditemukan, expired, atau sudah habis
 - `VOUCHER_MIN_SPEND`: Subtotal tidak memenuhi minimum pembelian
 - `VOUCHER_ALREADY_USED`: User sudah menggunakan voucher (jika ada limit per user)
-- `404 NOT_FOUND` (`voucher not found`): kode tidak dikenal atau milik tenant lain. Voucher bersifat per tenant; kode dari tenant lain diperlakukan sama dengan kode yang tidak ada, dan checkout mengabaikannya (diskon 0).
+- Kode yang tidak dikenal atau milik tenant lain dijawab `400 VOUCHER_INVALID` (`voucher tidak ditemukan`). Voucher bersifat per tenant; kode dari tenant lain diperlakukan sama dengan kode yang tidak ada, dan checkout mengabaikannya (diskon 0).
 
 ---
 

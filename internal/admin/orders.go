@@ -8,6 +8,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/noah-isme/backend-toko/internal/common"
 	dbgen "github.com/noah-isme/backend-toko/internal/db/gen"
@@ -18,6 +19,10 @@ import (
 // carry inventory and payment side effects.
 type OrdersHandler struct {
 	Q dbgen.Querier
+	// Pool runs MarkRefunded's update and payment event in one transaction.
+	Pool *pgxpool.Pool
+
+	runRefundTx refundTxRunner // test seam; nil uses Pool
 	// ExportBatchSize is the number of orders fetched per export page
 	// (default 1000). Tests lower it to exercise page boundaries.
 	ExportBatchSize int

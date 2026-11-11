@@ -126,6 +126,15 @@
 ## Drain & Rolling Update
 - Set readiness=false, tunggu job selesai, deploy, verifikasi health & alerts clear.
 
+## Deploy prerequisite: courier webhook secret
+- `POST /api/v1/webhooks/shipping/{courier}` advances shipment and order status, so it is authenticated with a shared secret: set `SHIPPING_WEBHOOK_SECRET` in the API deploy config (Kubernetes secret / environment) and give the same value to each courier, who must send it in the `X-Webhook-Secret` header.
+- Without the secret the API accepts courier webhooks only when `APP_ENV=development` (one warning log per request) and answers `401 UNAUTHORIZED` in every other environment, so a staging/production deploy without it rejects all courier callbacks.
+- The API logs `SHIPPING_WEBHOOK_SECRET is not set: courier webhooks are rejected outside development` at startup whenever it is unset. `APP_ENV` defaults to `development`, so treat that warning on a deployed instance as a misconfiguration (set `APP_ENV` and the secret).
+- Rotation: deploy the new value to the API and the courier at the same time; requests with the old value get `401` until the courier switches (couriers retry failed callbacks).
+
+## Expired stock reservations
+- There is no separate reservation sweep: unpaid orders are expired, and their stock and flash-sale quota released, by the worker's `checkout_expiry` periodic job once the payment deadline plus `JOB_CHECKOUT_EXPIRY_GRACE_SEC` has passed (see "Periodic jobs"). The job only runs with `WORKER_JOBS_ENABLED=true` (default `false`); until it is enabled, abandoned `PENDING_PAYMENT` orders keep their stock reserved (checkout no longer sweeps expired reservations). `RESERVATION_SWEEP_INTERVAL_SEC` / `RESERVATION_SWEEP_BATCH` no longer exist.
+
 ## Migration 000040 lock timeout
 Migration `000040_flash_sale_order_items_item_index` builds `idx_flash_sale_order_items_item` with a plain `CREATE INDEX` under `SET LOCAL lock_timeout = '5s'`. `deploy.yml` runs it while the old api/worker still serve checkout traffic, so a long settlement transaction on `flash_sale_order_items` can make it time out.
 - Symptom: the deploy job fails with `up: migration failed: canceling statement due to lock timeout`; any later `up` reports `Dirty database version 40. Fix and force version.`. The restart steps do not run, so the old binaries keep serving. No index is left behind (the whole file runs in one implicit transaction).

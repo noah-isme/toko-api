@@ -342,7 +342,9 @@ func TestIntegrationVoucherOfOtherTenantNotRedeemable(t *testing.T) {
 	req = req.WithContext(tenant.WithTenant(common.WithUserID(req.Context(), e.buyer), e.tenB))
 	applyRec := httptest.NewRecorder()
 	r.ServeHTTP(applyRec, req)
-	assert.Equal(t, http.StatusNotFound, applyRec.Code, applyRec.Body.String())
+	// Another tenant's code reads exactly like an unknown one: 400 VOUCHER_INVALID.
+	assert.Equal(t, http.StatusBadRequest, applyRec.Code, applyRec.Body.String())
+	assert.Contains(t, applyRec.Body.String(), `"VOUCHER_INVALID"`)
 	assert.Equal(t, "", e.scalar(`SELECT COALESCE(applied_voucher_code,'') FROM carts WHERE id=$1`, cartB))
 
 	// Checkout path: even if the code were stored on the cart, pricing rejects it.

@@ -551,7 +551,9 @@ func (s *Service) itemEligible(ctx context.Context, productID pgtype.UUID, vouch
 
 // errVoucherNotFound is returned for unknown codes and for codes owned by
 // another tenant alike, so the two cases are indistinguishable to callers.
-var errVoucherNotFound = common.NewAppError("NOT_FOUND", "voucher not found", http.StatusNotFound, nil)
+// It is a 400 VOUCHER_INVALID, the code the cart contract documents for an
+// unknown voucher.
+var errVoucherNotFound = common.NewAppError("VOUCHER_INVALID", "voucher tidak ditemukan", http.StatusBadRequest, nil)
 
 func (s *Service) evaluateVoucher(ctx context.Context, cart dbgen.Cart, code string) (int64, dbgen.Voucher, error) {
 	if code == "" {

@@ -85,7 +85,11 @@ On successful checkout, the backend automatically creates a payment intent via t
 - `paymentUrl` — the provider's redirect URL for the customer to complete payment
 - `paymentExpiry` — when the intent expires (default 15 minutes; for Midtrans this is also the provider-side deadline for every method, including VA and bank transfer)
 
-If no payment provider is configured or intent creation fails, the order is still created with status `pending_payment`. In this case `paymentUrl` is an empty string and `paymentExpiry` is `null`. The customer can retry payment via `POST /api/v1/payments/intent`.
+If no payment provider is configured or intent creation fails, the order is still created with status `pending_payment`. In this case `paymentUrl` is an empty string and `paymentExpiry` is `null`. The provider error is logged server-side (`checkout: payment intent not created`) and the response is still `201 Created`; the stock reservation is kept (released by the checkout-expiry job if the order is never paid). The customer can retry payment via `POST /api/v1/payments/intent` while the reservation is live. Once the reservation has expired (default 15 minutes, `PAYMENT_INTENT_EXPIRES_MIN`), that call returns `409 RESERVATION_EXPIRED`, releases the stock and cancels the order, so the customer must order again.
+
+### Expired orders and `order.canceled`
+
+Checkout does not sweep other orders' reservations. An unpaid order keeps its stock reserved until its payment deadline (the latest payment's `expiresAt`, or `createdAt` + `PAYMENT_INTENT_EXPIRES_MIN` when it has no payment) plus a grace period has passed; the worker's checkout-expiry job then moves it to `expired`, expires its pending payments, returns its stock and flash-sale quota, and emits `payment.expired` and `order.canceled` (`reason: "payment_deadline"`, `source: "worker"`; see [webhooks](webhooks.md)). The job runs only when `WORKER_JOBS_ENABLED=true` (see RUNBOOK "Periodic jobs").
 
 ### Order Status Flow
 ```
@@ -115,3 +119,17 @@ Status values are returned in **lowercase** (e.g. `pending_payment`, not `PENDIN
 | 500 | `INTERNAL` | `shippingAddressId` does not exist or belongs to another user |
 | 500 | `INTERNAL` | Cart is empty or does not belong to the user |
 | 500 | `INTERNAL` | Tenant context missing |
+
+### Idempotency-Key
+
+`POST /api/v1/checkout` and `POST /api/v1/checkout/draft` accept an optional `Idempotency-Key` request header (also accepted on `POST /payments/intent` and the cart write routes):
+
+- Same key while the first request is still in flight, or after it succeeded (status < 400): `409 IDEMPOTENT_REPLAY` (`{"error":{"code":"IDEMPOTENT_REPLAY","message":"duplicate request"}}`); the handler does not run again. The key is kept for `IDEMPOTENCY_TTL_SEC` (default 600 s).
+- A non-2xx response (or a server panic) releases the key, so a retry with the same key reaches the handler again.
+- If the idempotency store (Redis) is unavailable the request is served **without** idempotency rather than failing (fail open; logged and counted in `toko_idempotency_fail_open_total`).
+- The server key is the hash of the header value only (not scoped to user, tenant or path), so clients must make keys unique, e.g. `<purpose>:<resourceId>:<uuid>`.
+- **Known gap on `POST /checkout`:** if the order commit succeeded server-side but the client observed an error (connection drop, or a post-commit failure reported as 5xx), the key is released, so a retry with the same key may create a second order, exactly as a retry without a key does today.
+
+| HTTP | Code | Description |
+|------|------|-------------|
+| 409 | `IDEMPOTENT_REPLAY` | A request with the same `Idempotency-Key` is still in flight or already succeeded |

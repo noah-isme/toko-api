@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -52,6 +53,35 @@ func (l Locker) WithLock(ctx context.Context, key string, ttl time.Duration, fn 
 		case <-timer.C:
 		}
 	}
+}
+
+// TryAcquire makes a single attempt to take the lock for key and never waits.
+// When acquired is true the caller must call release (safe to call more than
+// once); it deletes the key only if this caller still owns it. When the key is
+// already held, acquired is false and err is nil. A Redis failure returns err.
+// Unlike TryLock it hands the lock to the caller instead of running a
+// callback, so the caller can tell "held by someone else" apart from "Redis
+// unreachable" and choose to poll or fail open.
+func (l Locker) TryAcquire(ctx context.Context, key string, ttl time.Duration) (release func(), acquired bool, err error) {
+	noop := func() {}
+	if l.R == nil {
+		return noop, false, errors.New("lock: redis client not configured")
+	}
+	if ttl <= 0 {
+		ttl = 30 * time.Second
+	}
+	token := uuid.NewString()
+	ok, err := l.R.SetNX(ctx, key, token, ttl).Result()
+	if err != nil {
+		return noop, false, err
+	}
+	if !ok {
+		return noop, false, nil
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() { l.release(context.Background(), key, token) })
+	}, true, nil
 }
 
 // TryLock makes a single attempt to take the lock. When another holder has it,

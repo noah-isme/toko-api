@@ -34,21 +34,21 @@ func (stubWebhookProvider) VerifyWebhook(_ *http.Request, body []byte) (payment.
 	return payment.WebhookVerifyResult{Valid: true, OrderID: strings.TrimSpace(string(body)), Status: "PAID", ProviderPayload: []byte(`{"stub":true}`)}, nil
 }
 
-// slowVoucherSettler stands in for the voucher service's network/DB latency: it waits,
-// then settles through the real voucher.Service, which runs on the pool (not the
-// webhook transaction) exactly like cmd/api/main.go wires it.
+// slowVoucherSettler stands in for the voucher service's latency: it waits,
+// then settles through the real voucher.Service on the webhook's settlement
+// transaction (q), exactly like cmd/api/main.go wires it.
 type slowVoucherSettler struct {
 	delay time.Duration
 	inner *voucher.Service
 }
 
-func (s slowVoucherSettler) Settle(ctx context.Context, tenantID pgtype.UUID, code string, orderID, userID pgtype.UUID, amount int64) error {
+func (s slowVoucherSettler) SettleTx(ctx context.Context, q voucher.SettleQueries, tenantID pgtype.UUID, code string, orderID, userID pgtype.UUID, amount int64) error {
 	select {
 	case <-time.After(s.delay):
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	return s.inner.Settle(ctx, tenantID, code, orderID, userID, amount)
+	return s.inner.SettleTx(ctx, q, tenantID, code, orderID, userID, amount)
 }
 
 func randHex() string {

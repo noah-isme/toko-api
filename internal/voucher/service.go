@@ -92,12 +92,38 @@ func (s *Service) Preview(ctx context.Context, tenantID pgtype.UUID, code string
 	return PreviewResult{Discount: discount, EligibleAmount: eligible, Code: voucher.Code}, nil
 }
 
-// Settle records voucher usage at order payment time ensuring idempotency.
+// SettleQueries is the slice of the generated queries SettleTx needs. Callers
+// pass queries bound to their own transaction so the usage row and the
+// used_count increment commit or roll back with it. *dbgen.Queries and the
+// service's Querier satisfy it.
+type SettleQueries interface {
+	GetVoucherByCodeForUpdate(ctx context.Context, arg dbgen.GetVoucherByCodeForUpdateParams) (dbgen.Voucher, error)
+	GetVoucherUsageByOrder(ctx context.Context, arg dbgen.GetVoucherUsageByOrderParams) (dbgen.VoucherUsage, error)
+	InsertVoucherUsage(ctx context.Context, arg dbgen.InsertVoucherUsageParams) error
+	IncreaseVoucherUsedCount(ctx context.Context, id pgtype.UUID) error
+}
+
+var _ SettleQueries = (*dbgen.Queries)(nil)
+
+// Settle records voucher usage at order payment time on the service's own
+// queries (no caller transaction). See SettleTx.
+func (s *Service) Settle(ctx context.Context, tenantID pgtype.UUID, code string, orderID pgtype.UUID, userID pgtype.UUID, amount int64) error {
+	if s == nil || s.Q == nil {
+		return errors.New("voucher service not configured")
+	}
+	return s.SettleTx(ctx, s.Q, tenantID, code, orderID, userID, amount)
+}
+
+// SettleTx records voucher usage at order payment time on q (the caller's
+// transaction), idempotently per (voucher, order). Every query error,
+// including the used_count increment's, is returned so the caller can roll
+// the whole settlement back.
+//
 // tenantID is the order's tenant and the code is resolved within it only
 // (codes are unique per tenant), so another tenant's voucher with the same code
 // is never settled against the order.
-func (s *Service) Settle(ctx context.Context, tenantID pgtype.UUID, code string, orderID pgtype.UUID, userID pgtype.UUID, amount int64) error {
-	if s == nil || s.Q == nil {
+func (s *Service) SettleTx(ctx context.Context, q SettleQueries, tenantID pgtype.UUID, code string, orderID pgtype.UUID, userID pgtype.UUID, amount int64) error {
+	if s == nil || q == nil {
 		return errors.New("voucher service not configured")
 	}
 	if strings.TrimSpace(code) == "" || !orderID.Valid || amount < 0 {
@@ -109,33 +135,32 @@ func (s *Service) Settle(ctx context.Context, tenantID pgtype.UUID, code string,
 			Msg("voucher settlement skipped: order has no tenant")
 		return nil
 	}
-	voucher, err := s.Q.GetVoucherByCodeForUpdate(ctx, dbgen.GetVoucherByCodeForUpdateParams{TenantID: tenantID, Code: code})
+	voucher, err := q.GetVoucherByCodeForUpdate(ctx, dbgen.GetVoucherByCodeForUpdateParams{TenantID: tenantID, Code: code})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			// Unknown in the order's tenant (deleted, or a code that only
 			// exists in another tenant): checkout gave no discount for it.
 			return nil
 		}
-		return err
+		return fmt.Errorf("lock voucher: %w", err)
 	}
-	if amount < 0 {
-		amount = 0
-	}
-	_, err = s.Q.GetVoucherUsageByOrder(ctx, dbgen.GetVoucherUsageByOrderParams{VoucherID: voucher.ID, OrderID: orderID})
+	_, err = q.GetVoucherUsageByOrder(ctx, dbgen.GetVoucherUsageByOrderParams{VoucherID: voucher.ID, OrderID: orderID})
 	if err == nil {
 		return nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
-		return err
+		return fmt.Errorf("read voucher usage: %w", err)
 	}
 	params := dbgen.InsertVoucherUsageParams{VoucherID: voucher.ID, OrderID: orderID, Amount: amount}
 	if userID.Valid {
 		params.UserID = userID
 	}
-	if err := s.Q.InsertVoucherUsage(ctx, params); err != nil {
-		return err
+	if err := q.InsertVoucherUsage(ctx, params); err != nil {
+		return fmt.Errorf("insert voucher usage: %w", err)
 	}
-	_ = s.Q.IncreaseVoucherUsedCount(ctx, voucher.ID)
+	if err := q.IncreaseVoucherUsedCount(ctx, voucher.ID); err != nil {
+		return fmt.Errorf("increase voucher used count: %w", err)
+	}
 	return nil
 }
 

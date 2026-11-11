@@ -53,16 +53,16 @@ SELECT id,
        created_at
 FROM orders
 WHERE tenant_id = $1
-  AND ($2 IS NULL OR status = $2)
+  AND ($2::order_status IS NULL OR status = $2::order_status)
 ORDER BY created_at DESC
 LIMIT $4 OFFSET $3
 `
 
 type ListOrdersByTenantParams struct {
-	TenantID    pgtype.UUID `json:"tenant_id"`
-	Status      interface{} `json:"status"`
-	OffsetValue int32       `json:"offset_value"`
-	LimitValue  int32       `json:"limit_value"`
+	TenantID    pgtype.UUID     `json:"tenant_id"`
+	Status      NullOrderStatus `json:"status"`
+	OffsetValue int32           `json:"offset_value"`
+	LimitValue  int32           `json:"limit_value"`
 }
 
 type ListOrdersByTenantRow struct {

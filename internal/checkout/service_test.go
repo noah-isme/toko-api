@@ -1,9 +1,18 @@
 package checkout
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/rs/zerolog"
+
+	dbgen "github.com/noah-isme/backend-toko/internal/db/gen"
 )
 
 func TestInputMatchesContract(t *testing.T) {
@@ -123,4 +132,87 @@ func TestAllowedPaymentMethodsMatchContract(t *testing.T) {
 			t.Errorf("contract payment method %q not in allowedPaymentMethods", m)
 		}
 	}
+}
+
+type fakeIntentCreator struct {
+	pay   dbgen.Payment
+	err   error
+	calls int
+}
+
+func (f *fakeIntentCreator) CreateIntent(_ context.Context, _ string, _ int64, _, _ string) (dbgen.Payment, error) {
+	f.calls++
+	return f.pay, f.err
+}
+
+func TestAttachPaymentIntent(t *testing.T) {
+	expiry := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	tests := []struct {
+		name       string
+		creator    *fakeIntentCreator
+		wantURL    string
+		wantExpiry *time.Time
+		wantWarn   bool
+	}{
+		{
+			name:     "provider error keeps order pending without payment data",
+			creator:  &fakeIntentCreator{err: errors.New("midtrans server key is required")},
+			wantWarn: true,
+		},
+		{
+			name: "success with redirect and expiry",
+			creator: &fakeIntentCreator{pay: dbgen.Payment{
+				RedirectUrl: pgtype.Text{String: "https://pay.example/redirect", Valid: true},
+				ExpiresAt:   pgtype.Timestamptz{Time: expiry, Valid: true},
+			}},
+			wantURL:    "https://pay.example/redirect",
+			wantExpiry: &expiry,
+		},
+		{
+			name: "success with empty redirect",
+			creator: &fakeIntentCreator{pay: dbgen.Payment{
+				ExpiresAt: pgtype.Timestamptz{Time: expiry, Valid: true},
+			}},
+			wantExpiry: &expiry,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			logger := zerolog.New(&buf)
+			out := Output{OrderID: "order-uuid", Status: "pending_payment"}
+			attachPaymentIntent(context.Background(), tc.creator, &logger, &out, 150000, "bank_transfer")
+
+			if tc.creator.calls != 1 {
+				t.Fatalf("CreateIntent calls = %d, want 1", tc.creator.calls)
+			}
+			if out.Status != "pending_payment" {
+				t.Errorf("status = %q, want pending_payment", out.Status)
+			}
+			if out.PaymentURL != tc.wantURL {
+				t.Errorf("paymentUrl = %q, want %q", out.PaymentURL, tc.wantURL)
+			}
+			switch {
+			case tc.wantExpiry == nil && out.PaymentExpiry != nil:
+				t.Errorf("paymentExpiry = %v, want nil", *out.PaymentExpiry)
+			case tc.wantExpiry != nil && (out.PaymentExpiry == nil || !out.PaymentExpiry.Equal(*tc.wantExpiry)):
+				t.Errorf("paymentExpiry = %v, want %v", out.PaymentExpiry, *tc.wantExpiry)
+			}
+			logged := buf.String()
+			if gotWarn := strings.Contains(logged, "payment intent not created"); gotWarn != tc.wantWarn {
+				t.Errorf("warning logged = %v, want %v (log: %q)", gotWarn, tc.wantWarn, logged)
+			}
+			if tc.wantWarn && !strings.Contains(logged, `"orderId":"order-uuid"`) {
+				t.Errorf("warning missing orderId: %q", logged)
+			}
+		})
+	}
+
+	t.Run("nil logger is safe on error", func(t *testing.T) {
+		out := Output{OrderID: "order-uuid", Status: "pending_payment"}
+		attachPaymentIntent(context.Background(), &fakeIntentCreator{err: errors.New("boom")}, nil, &out, 1, "bank_transfer")
+		if out.PaymentURL != "" || out.PaymentExpiry != nil {
+			t.Errorf("out = %+v, want empty payment fields", out)
+		}
+	})
 }

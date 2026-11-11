@@ -2,11 +2,15 @@ package payment
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha512"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -29,9 +33,37 @@ func TestMidtransCreateIntentUsesSnapAPI(t *testing.T) {
 		if r.Header.Get("Authorization") != wantAuth {
 			t.Fatalf("authorization = %q", r.Header.Get("Authorization"))
 		}
+		var body struct {
+			Expiry *struct {
+				StartTime string `json:"start_time"`
+				Unit      string `json:"unit"`
+				Duration  *int   `json:"duration"`
+			} `json:"expiry"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatalf("decode snap payload: %v", err)
+		}
+		if body.Expiry == nil {
+			t.Fatal("snap payload has no expiry object")
+		}
+		if body.Expiry.Unit != "minute" {
+			t.Fatalf("expiry.unit = %q, want minute", body.Expiry.Unit)
+		}
+		// 930 s rounds up to 16 whole minutes (snapExpiryWindow): Midtrans
+		// never closes before the local deadline.
+		if body.Expiry.Duration == nil || *body.Expiry.Duration != 16 {
+			t.Fatalf("expiry.duration = %v, want 16", body.Expiry.Duration)
+		}
+		if !regexp.MustCompile(`^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [+-]\d{4}$`).MatchString(body.Expiry.StartTime) {
+			t.Fatalf("expiry.start_time = %q, want yyyy-MM-dd HH:mm:ss +0700 style", body.Expiry.StartTime)
+		}
+		start, err := time.Parse("2006-01-02 15:04:05 -0700", body.Expiry.StartTime)
+		if err != nil || time.Since(start) > time.Minute || time.Until(start) > time.Minute {
+			t.Fatalf("expiry.start_time %q is not the intent creation time (err=%v)", body.Expiry.StartTime, err)
+		}
 		return jsonResponse(`{"token":"snap-token","redirect_url":"https://pay.example/snap-token"}`), nil
 	})}
-	result, err := (Midtrans{ServerKey: "server-key", BaseURL: "https://provider.test", HTTPClient: client}).CreateIntent(context.Background(), IntentRequest{OrderID: "order-1", Amount: 12500, ExpiresAtSec: 900})
+	result, err := (Midtrans{ServerKey: "server-key", BaseURL: "https://provider.test", HTTPClient: client}).CreateIntent(context.Background(), IntentRequest{OrderID: "order-1", Amount: 12500, ExpiresAtSec: 930})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,6 +130,81 @@ func TestXenditWebhookUsesCallbackToken(t *testing.T) {
 	result, err := (Xendit{CallbackToken: "callback-token"}).VerifyWebhook(req, body)
 	if err != nil || !result.Valid || result.OrderID != "order-3" || result.Status != "PAID" {
 		t.Fatalf("unexpected webhook result: %+v err=%v", result, err)
+	}
+}
+
+func TestMidtransVerifyWebhookSignature(t *testing.T) {
+	const serverKey = "SB-Mid-server-test-key"
+	const orderID, statusCode, gross = "order-1", "200", "150000.00"
+
+	plain := func(key string) string {
+		sum := sha512.Sum512([]byte(orderID + statusCode + gross + key))
+		return hex.EncodeToString(sum[:])
+	}
+	oldHMAC := func(key string) string {
+		mac := hmac.New(sha512.New, []byte(key))
+		mac.Write([]byte(orderID + statusCode + gross + key))
+		return hex.EncodeToString(mac.Sum(nil))
+	}
+	body := func(gross, sig, status string) []byte {
+		payload := map[string]string{
+			"order_id": orderID, "status_code": statusCode, "gross_amount": gross,
+			"transaction_status": status,
+		}
+		if sig != "" {
+			payload["signature_key"] = sig
+		}
+		b, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	tests := []struct {
+		name       string
+		serverKey  string
+		body       []byte
+		wantValid  bool
+		wantErr    string
+		wantStatus string
+	}{
+		{"plain sha512 valid", serverKey, body(gross, plain(serverKey), "settlement"), true, "", "PAID"},
+		{"old hmac scheme rejected", serverKey, body(gross, oldHMAC(serverKey), "settlement"), false, "invalid signature", ""},
+		{"tampered gross_amount rejected", serverKey, body("1.00", plain(serverKey), "settlement"), false, "invalid signature", ""},
+		{"empty server key rejects", "", body(gross, plain(""), "settlement"), false, "invalid signature", ""},
+		// Pinned: Midtrans emits lowercase hex, so uppercase is rejected (strict compare).
+		{"uppercase hex rejected", serverKey, body(gross, strings.ToUpper(plain(serverKey)), "settlement"), false, "invalid signature", ""},
+		{"missing signature_key rejected", serverKey, body(gross, "", "settlement"), false, "invalid signature", ""},
+		{"status settlement", serverKey, body(gross, plain(serverKey), "settlement"), true, "", "PAID"},
+		{"status deny", serverKey, body(gross, plain(serverKey), "deny"), true, "", "FAILED"},
+		{"status expire", serverKey, body(gross, plain(serverKey), "expire"), true, "", "EXPIRED"},
+		{"status cancel", serverKey, body(gross, plain(serverKey), "cancel"), true, "", "FAILED"},
+		{"status pending", serverKey, body(gross, plain(serverKey), "pending"), true, "", "PENDING"},
+		// TODO: capture + fraud_status handling is pre-existing and out of scope
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := (Midtrans{ServerKey: tc.serverKey}).VerifyWebhook(nil, tc.body)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if result.Valid != tc.wantValid {
+				t.Fatalf("Valid = %v, want %v (err=%v)", result.Valid, tc.wantValid, result.Err)
+			}
+			if !tc.wantValid {
+				if result.Err == nil || result.Err.Error() != tc.wantErr {
+					t.Fatalf("Err = %v, want %q", result.Err, tc.wantErr)
+				}
+				return
+			}
+			if result.Amount != 150000 || result.OrderID != orderID {
+				t.Fatalf("unexpected result: %+v", result)
+			}
+			if result.Status != tc.wantStatus {
+				t.Fatalf("Status = %v, want %v", result.Status, tc.wantStatus)
+			}
+		})
 	}
 }
 

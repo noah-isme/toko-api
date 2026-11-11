@@ -78,6 +78,31 @@ func (q *Queries) AdminCountProductsTotal(ctx context.Context, tenantID pgtype.U
 	return column_1, err
 }
 
+const adminCountRefundNeededPayments = `-- name: AdminCountRefundNeededPayments :one
+WITH latest AS (
+    SELECT DISTINCT ON (order_id) id, order_id, provider, status, provider_payload, created_at, updated_at, channel, intent_token, redirect_url, amount, expires_at, tenant_id, refunded_amount
+    FROM payments
+    WHERE tenant_id = $1
+    ORDER BY order_id, created_at DESC, id DESC
+)
+SELECT COUNT(*)
+FROM latest p
+JOIN orders o ON o.id = p.order_id AND o.tenant_id = $1
+WHERE p.status = 'PAID'
+  AND o.status NOT IN ('PAID', 'PACKED', 'SHIPPED', 'OUT_FOR_DELIVERY', 'DELIVERED')
+`
+
+// Refund-needed payments: the latest payment per order (same "latest" rule as
+// GetLatestPaymentByOrder, plus id as a deterministic tie-break) is PAID while
+// the order is outside the paid lineage. Predicate identical to the
+// REFUND_PENDING derivation in payment.ConsolidatedStatus.
+func (q *Queries) AdminCountRefundNeededPayments(ctx context.Context, tenantID pgtype.UUID) (int64, error) {
+	row := q.db.QueryRow(ctx, adminCountRefundNeededPayments, tenantID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const adminCountVouchers = `-- name: AdminCountVouchers :one
 SELECT COUNT(*)
 FROM vouchers v
@@ -322,6 +347,76 @@ func (q *Queries) AdminListOrders(ctx context.Context, arg AdminListOrdersParams
 	return items, nil
 }
 
+const adminListRefundNeededPayments = `-- name: AdminListRefundNeededPayments :many
+WITH latest AS (
+    SELECT DISTINCT ON (order_id) id, order_id, provider, status, provider_payload, created_at, updated_at, channel, intent_token, redirect_url, amount, expires_at, tenant_id, refunded_amount
+    FROM payments
+    WHERE tenant_id = $1
+    ORDER BY order_id, created_at DESC, id DESC
+)
+SELECT p.id,
+       p.order_id,
+       o.order_number,
+       p.provider,
+       p.amount,
+       o.status AS order_status,
+       p.updated_at AS paid_at,
+       u.email
+FROM latest p
+JOIN orders o ON o.id = p.order_id AND o.tenant_id = $1
+LEFT JOIN users u ON u.id = o.user_id
+WHERE p.status = 'PAID'
+  AND o.status NOT IN ('PAID', 'PACKED', 'SHIPPED', 'OUT_FOR_DELIVERY', 'DELIVERED')
+ORDER BY p.updated_at DESC, p.id
+LIMIT $3 OFFSET $2
+`
+
+type AdminListRefundNeededPaymentsParams struct {
+	TenantID    pgtype.UUID `json:"tenant_id"`
+	OffsetValue int32       `json:"offset_value"`
+	LimitValue  int32       `json:"limit_value"`
+}
+
+type AdminListRefundNeededPaymentsRow struct {
+	ID          pgtype.UUID        `json:"id"`
+	OrderID     pgtype.UUID        `json:"order_id"`
+	OrderNumber pgtype.Text        `json:"order_number"`
+	Provider    pgtype.Text        `json:"provider"`
+	Amount      pgtype.Int8        `json:"amount"`
+	OrderStatus OrderStatus        `json:"order_status"`
+	PaidAt      pgtype.Timestamptz `json:"paid_at"`
+	Email       pgtype.Text        `json:"email"`
+}
+
+func (q *Queries) AdminListRefundNeededPayments(ctx context.Context, arg AdminListRefundNeededPaymentsParams) ([]AdminListRefundNeededPaymentsRow, error) {
+	rows, err := q.db.Query(ctx, adminListRefundNeededPayments, arg.TenantID, arg.OffsetValue, arg.LimitValue)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []AdminListRefundNeededPaymentsRow
+	for rows.Next() {
+		var i AdminListRefundNeededPaymentsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.OrderID,
+			&i.OrderNumber,
+			&i.Provider,
+			&i.Amount,
+			&i.OrderStatus,
+			&i.PaidAt,
+			&i.Email,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const adminListVouchers = `-- name: AdminListVouchers :many
 SELECT v.id,
        v.code,
@@ -421,6 +516,56 @@ func (q *Queries) AdminListVouchers(ctx context.Context, arg AdminListVouchersPa
 		return nil, err
 	}
 	return items, nil
+}
+
+const adminMarkPaymentRefunded = `-- name: AdminMarkPaymentRefunded :one
+UPDATE payments p
+SET status = 'REFUNDED',
+    refunded_amount = COALESCE(p.amount, o.pricing_total),
+    updated_at = now()
+FROM orders o
+WHERE p.id = $1
+  AND p.tenant_id = $2
+  AND o.id = p.order_id
+  AND o.tenant_id = $2
+  AND p.status = 'PAID'
+  AND o.status NOT IN ('PAID', 'PACKED', 'SHIPPED', 'OUT_FOR_DELIVERY', 'DELIVERED')
+  AND p.id = (
+      SELECT id FROM payments
+      WHERE order_id = p.order_id AND tenant_id = $2
+      ORDER BY created_at DESC, id DESC
+      LIMIT 1
+  )
+RETURNING p.id, p.order_id, p.status, p.amount
+`
+
+type AdminMarkPaymentRefundedParams struct {
+	ID       pgtype.UUID `json:"id"`
+	TenantID pgtype.UUID `json:"tenant_id"`
+}
+
+type AdminMarkPaymentRefundedRow struct {
+	ID      pgtype.UUID   `json:"id"`
+	OrderID pgtype.UUID   `json:"order_id"`
+	Status  PaymentStatus `json:"status"`
+	Amount  pgtype.Int8   `json:"amount"`
+}
+
+// Drains one refund-needed payment (manual ops: no provider refund is called).
+// Only the latest payment of a non-paid-lineage order that is still PAID
+// qualifies; anything else matches no row (ErrNoRows -> 409 NOT_REFUNDABLE).
+// refunded_amount is set to the paid amount, keeping the refund lifecycle rule
+// (REFUNDED <=> refunded_amount equals the paid amount, migration 000044).
+func (q *Queries) AdminMarkPaymentRefunded(ctx context.Context, arg AdminMarkPaymentRefundedParams) (AdminMarkPaymentRefundedRow, error) {
+	row := q.db.QueryRow(ctx, adminMarkPaymentRefunded, arg.ID, arg.TenantID)
+	var i AdminMarkPaymentRefundedRow
+	err := row.Scan(
+		&i.ID,
+		&i.OrderID,
+		&i.Status,
+		&i.Amount,
+	)
+	return i, err
 }
 
 const adminOrderStats = `-- name: AdminOrderStats :one

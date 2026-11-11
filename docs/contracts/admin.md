@@ -490,6 +490,14 @@ Advances the order status using state-machine validation. The `{id}` path parame
 
 The backend rejects transitions to an equal or previous state in the status rank.
 
+The order must belong to the admin's tenant; an order of another tenant is reported as `404 NOT_FOUND` and nothing is written.
+
+**Cancellation:**
+
+- `PENDING_PAYMENT` → `CANCELLED` runs in one transaction under the order row lock (lock order: order, payments, reservations): `PENDING` payments become `EXPIRED`, still-`RESERVED` inventory reservations become `RELEASED` and their stock is returned, the flash-sale quota is released, and the order is cancelled. If the order left `PENDING_PAYMENT` before its row was locked (paid or expired concurrently), nothing is written and the response is `409 ORDER_STATUS_CHANGED`.
+- `PAID` → `CANCELLED` only changes the order status. Committed stock is not restocked and no refund is issued: refund and restock are manual.
+- Both emit the `order.canceled` event after the change is committed, with payload `{orderId, tenantId, status: "CANCELLED", userId?, email?, source: "admin"}`.
+
 `EXPIRED` is a system-only terminal status (set by the worker when the payment deadline passed, or
 by a provider-reported expiry). It is not a valid target here and nothing transitions out of it
 (`400 BAD_REQUEST` for the target, `409 INVALID_STATE` from it). Admin order objects return
@@ -499,7 +507,7 @@ whose `paymentStatus` is `PAID` received a late payment and needs a manual refun
 
 **Response:** `204 No Content`
 
-Common error codes: `UNAUTHORIZED`, `FORBIDDEN`, `BAD_REQUEST`, `NOT_FOUND`, `INVALID_STATE` (transition not allowed), `INTERNAL`.
+Common error codes: `UNAUTHORIZED`, `FORBIDDEN`, `BAD_REQUEST`, `MISSING_TENANT`, `NOT_FOUND` (unknown order or another tenant's order), `INVALID_STATE` (transition not allowed), `ORDER_STATUS_CHANGED` (409, the order left `PENDING_PAYMENT` during cancellation), `INTERNAL`.
 
 ---
 
@@ -1376,6 +1384,71 @@ role.
 
 ---
 
+## 6.35 Payments needing refund
+
+```http
+GET /api/v1/admin/payments/refund-needed?page=1&limit=20
+Authorization: Bearer <admin_token>
+```
+
+Requires `refunds:write`. Lists the tenant's payments that need a manual refund: for each order, the **latest** payment (newest `created_at`, then `id`) is `PAID` while the order is not in `paid`, `packed`, `shipped`, `out_for_delivery` or `delivered` (typically `cancelled`). This is the same rule that makes `GET /payments/{orderId}/status` report `REFUND_PENDING`. Newest first (`paidAt` descending).
+
+**Query parameters:** `page` (default `1`), `limit` (default `20`, capped at `100`).
+
+**Response:** `200 OK`
+
+```json
+{
+  "data": [
+    {
+      "id": "payment-uuid",
+      "orderId": "order-uuid",
+      "orderNumber": "ORD-20261001-0001",
+      "provider": "midtrans",
+      "amount": 150000,
+      "orderStatus": "cancelled",
+      "paidAt": "2026-10-01T08:30:00Z",
+      "customerEmail": "buyer@example.com"
+    }
+  ],
+  "pagination": { "page": 1, "perPage": 20, "totalItems": 1 }
+}
+```
+
+`orderNumber` and `customerEmail` are omitted when unknown. `paidAt` is the payment's last update time (when it became `PAID`).
+
+Common error codes: `UNAUTHORIZED`, `FORBIDDEN`, `INTERNAL`.
+
+---
+
+## 6.36 Mark payment refunded
+
+```http
+POST /api/v1/admin/payments/{id}/mark-refunded
+Authorization: Bearer <admin_token>
+```
+
+Requires `refunds:write`. Records that a refund-needed payment (6.35) has been refunded. This is a **manual operations action**: no provider refund is triggered; refund the money at the provider first, then call this. The payment moves `PAID -> REFUNDED` and a `payment_events` row (`status: REFUNDED`, payload `event: "admin.mark_refunded"`) is written in the same transaction. Only a payment in the refund-needed set of the caller's tenant qualifies. The action is audited (`audit_logs.action = "payment.mark_refunded"`, `resource_type = "payment"`, metadata `tenantId`, `orderId`, `amount`). Afterwards `GET /payments/{orderId}/status` reports `REFUNDED`, and the payment webhook treats `REFUNDED` as terminal (see [webhooks](webhooks.md)).
+
+**Response:** `200 OK`
+
+```json
+{
+  "data": { "id": "payment-uuid", "orderId": "order-uuid", "status": "refunded" }
+}
+```
+
+**Errors:**
+
+- `400 BAD_REQUEST` — `id` is not a UUID
+- `409 NOT_REFUNDABLE` — the payment is not in the refund-needed set (already refunded, not `PAID`, not the order's latest payment, the order is in the paid lineage, or the payment belongs to another tenant)
+
+Common error codes: `UNAUTHORIZED`, `FORBIDDEN`, `BAD_REQUEST`, `NOT_REFUNDABLE`, `INTERNAL`.
+
+The refund-needed payments are the late payments of the payment webhook (`payment.late`, see [webhooks](webhooks.md)): a `PAID` notification for an order that had already expired or been cancelled, or a second payment for a paid order. Mark-refunded also sets the payment's `refundedAmount` to the paid amount, as the refund flow does for a full refund.
+
+---
+
 ## Permissions per endpoint
 
 `owner` and `admin` hold every tenant permission. Rows marked
@@ -1397,7 +1470,7 @@ role.
 | `PATCH /admin/orders/{id}/status`, `POST /admin/orders/{id}/shipment` | `orders:write` |
 | `GET /admin/returns` | `returns:read` |
 | `PATCH /admin/returns/{returnId}` | `returns:write` |
-| `POST /admin/returns/{returnId}/refund`, `POST /admin/orders/{id}/confirm-payment` | `refunds:write` |
+| `POST /admin/returns/{returnId}/refund`, `POST /admin/orders/{id}/confirm-payment`, `GET /admin/payments/refund-needed`, `POST /admin/payments/{id}/mark-refunded` | `refunds:write` |
 | `GET /admin/customers`, `GET /admin/newsletter/subscribers` | `customers:read` |
 | `GET /admin/support/tickets`, `GET /admin/support/tickets/{ticketId}/messages` | `support:read` |
 | `PATCH /admin/support/tickets/{ticketId}`, `POST /admin/support/tickets/{ticketId}/messages` | `support:write` |

@@ -3,8 +3,8 @@ package payment
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
 	"crypto/sha512"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -378,7 +378,7 @@ func (m Midtrans) VerifyWebhook(_ *http.Request, body []byte) (WebhookVerifyResu
 
 	expected := m.computeSignature(payload.OrderID, payload.StatusCode, payload.GrossAmount)
 	provided := strings.TrimSpace(payload.SignatureKey)
-	if expected == "" || provided == "" || !hmac.Equal([]byte(expected), []byte(provided)) {
+	if expected == "" || provided == "" || subtle.ConstantTimeCompare([]byte(expected), []byte(provided)) != 1 {
 		return WebhookVerifyResult{Valid: false, Err: errors.New("invalid signature")}, nil
 	}
 
@@ -403,12 +403,9 @@ func (m Midtrans) computeSignature(orderID, statusCode, grossAmount string) stri
 	if key == "" {
 		return ""
 	}
-	mac := hmac.New(sha512.New, []byte(key))
-	mac.Write([]byte(orderID))
-	mac.Write([]byte(statusCode))
-	mac.Write([]byte(grossAmount))
-	mac.Write([]byte(key))
-	return hex.EncodeToString(mac.Sum(nil))
+	// Midtrans signature_key is plain SHA512(order_id+status_code+gross_amount+ServerKey), not an HMAC.
+	sum := sha512.Sum512([]byte(orderID + statusCode + grossAmount + key))
+	return hex.EncodeToString(sum[:])
 }
 
 func parseMidtransAmount(value string) (int64, error) {

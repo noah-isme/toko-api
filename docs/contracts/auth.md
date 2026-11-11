@@ -22,18 +22,15 @@ Content-Type: application/json
 ```json
 {
   "data": {
-    "user": {
-      "id": "uuid-here",
-      "name": "John Doe",
-      "email": "john@example.com",
-      "createdAt": "2025-12-07T10:00:00Z"
-    },
-    "accessToken": "eyJhbGc..."
+    "id": "uuid-here",
+    "name": "John Doe",
+    "email": "john@example.com",
+    "createdAt": "2025-12-07T10:00:00Z"
   }
 }
 ```
 
-**Set-Cookie:** `refresh_token=...; HttpOnly; Secure; SameSite=Lax; Path=/api/v1/auth`
+Register returns only the created `<User>`: no access token is issued and no refresh cookie is set. Clients call `POST /api/v1/auth/login` next to sign in (login does not require a verified email).
 
 ---
 

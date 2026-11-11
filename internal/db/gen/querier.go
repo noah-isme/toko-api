@@ -41,6 +41,11 @@ type Querier interface {
 	// total <= effective threshold -> low; else in). Keep the three copies in sync.
 	AdminCountProducts(ctx context.Context, arg AdminCountProductsParams) (int64, error)
 	AdminCountProductsTotal(ctx context.Context, tenantID pgtype.UUID) (int64, error)
+	// Refund-needed payments: the latest payment per order (same "latest" rule as
+	// GetLatestPaymentByOrder, plus id as a deterministic tie-break) is PAID while
+	// the order is outside the paid lineage. Predicate identical to the
+	// REFUND_PENDING derivation in payment.ConsolidatedStatus.
+	AdminCountRefundNeededPayments(ctx context.Context, tenantID pgtype.UUID) (int64, error)
 	AdminCountVouchers(ctx context.Context, arg AdminCountVouchersParams) (int64, error)
 	AdminCreateBrand(ctx context.Context, arg AdminCreateBrandParams) (AdminCreateBrandRow, error)
 	AdminCreateCategory(ctx context.Context, arg AdminCreateCategoryParams) (AdminCreateCategoryRow, error)
@@ -85,6 +90,7 @@ type Querier interface {
 	AdminListCategories(ctx context.Context, tenantID pgtype.UUID) ([]AdminListCategoriesRow, error)
 	AdminListOrders(ctx context.Context, arg AdminListOrdersParams) ([]AdminListOrdersRow, error)
 	AdminListProducts(ctx context.Context, arg AdminListProductsParams) ([]AdminListProductsRow, error)
+	AdminListRefundNeededPayments(ctx context.Context, arg AdminListRefundNeededPaymentsParams) ([]AdminListRefundNeededPaymentsRow, error)
 	AdminListVouchers(ctx context.Context, arg AdminListVouchersParams) ([]AdminListVouchersRow, error)
 	// Locks the products owning the listed variants, in product id order. Bulk
 	// stock takes these before AdminLockVariantsByIDs so every catalog writer
@@ -100,6 +106,12 @@ type Querier interface {
 	// Locks the listed variants plus every variant of the listed products, in one
 	// statement and in id order (bulk price with applyTo=both|variants).
 	AdminLockVariantsByIDsOrProducts(ctx context.Context, arg AdminLockVariantsByIDsOrProductsParams) ([]AdminLockVariantsByIDsOrProductsRow, error)
+	// Drains one refund-needed payment (manual ops: no provider refund is called).
+	// Only the latest payment of a non-paid-lineage order that is still PAID
+	// qualifies; anything else matches no row (ErrNoRows -> 409 NOT_REFUNDABLE).
+	// refunded_amount is set to the paid amount, keeping the refund lifecycle rule
+	// (REFUNDED <=> refunded_amount equals the paid amount, migration 000044).
+	AdminMarkPaymentRefunded(ctx context.Context, arg AdminMarkPaymentRefundedParams) (AdminMarkPaymentRefundedRow, error)
 	// Revenue rule (docs/contracts/analytics.md): total_revenue is net of
 	// non-FAILED refunds over revenue orders; average_order_value =
 	// total_revenue / revenue_orders. Status counters count every order.
@@ -187,6 +199,8 @@ type Querier interface {
 	CreateQuestion(ctx context.Context, arg CreateQuestionParams) (ProductQuestion, error)
 	CreateReview(ctx context.Context, arg CreateReviewParams) (Review, error)
 	CreateSession(ctx context.Context, arg CreateSessionParams) (Session, error)
+	// The shipment inherits the order's tenant (shipments.tenant_id is NOT NULL).
+	// pgx.ErrNoRows means the order does not exist.
 	CreateShipment(ctx context.Context, arg CreateShipmentParams) (CreateShipmentRow, error)
 	CreateUser(ctx context.Context, arg CreateUserParams) (CreateUserRow, error)
 	// Tenant-scoped voucher writes for the admin API (moved from voucher_rules.sql).

@@ -23,9 +23,13 @@ func (r OrdersTenantRepo) List(ctx context.Context, status *string, limit, offse
 	if err != nil {
 		return nil, err
 	}
+	var statusFilter dbgen.NullOrderStatus
+	if status != nil {
+		statusFilter = dbgen.NullOrderStatus{OrderStatus: dbgen.OrderStatus(*status), Valid: true}
+	}
 	params := dbgen.ListOrdersByTenantParams{
 		TenantID:    tid,
-		Status:      status,
+		Status:      statusFilter,
 		LimitValue:  limit,
 		OffsetValue: offset,
 	}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -28,6 +29,7 @@ import (
 	"github.com/noah-isme/backend-toko/internal/reservation"
 	"github.com/noah-isme/backend-toko/internal/tenant"
 	fx "github.com/noah-isme/backend-toko/internal/testutil/pgfixture"
+	"github.com/noah-isme/backend-toko/internal/voucher"
 )
 
 // Run with: TEST_DATABASE_URL=<migrated db> go test ./internal/payment/ -run Integration
@@ -412,10 +414,81 @@ func TestCreateIntentIntegration_RefusesOrderExpiredDuringProviderCall(t *testin
 	e := newWebhookEnv(t)
 	o := e.order(dbgen.OrderStatusPENDINGPAYMENT, dbgen.PaymentStatusEXPIRED, dbgen.InventoryReservationStatusRESERVED)
 	svc := &payment.Service{Q: e.d.Q, Pool: e.d.Pool, Provider: expiringProvider{d: e.d, orderID: o.ID}, IntentTTL: 15 * time.Minute}
-	_, err := svc.CreateIntent(context.Background(), fx.UUIDString(o.ID), 0, "bank_transfer", "")
+	// CreateIntent only serves an order of the caller's tenant.
+	ctx := tenant.WithTenant(context.Background(), fx.UUIDString(e.tenant))
+	_, err := svc.CreateIntent(ctx, fx.UUIDString(o.ID), 0, "bank_transfer", "")
 	require.ErrorIs(t, err, payment.ErrOrderNotPayable)
 	require.Equal(t, 1, e.d.Int(`SELECT count(*) FROM payments WHERE order_id = $1`, o.ID), "no live payment may be stored for an expired order")
 
-	_, err = svc.CreateIntent(context.Background(), fx.UUIDString(o.ID), 0, "bank_transfer", "")
+	_, err = svc.CreateIntent(ctx, fx.UUIDString(o.ID), 0, "bank_transfer", "")
 	require.ErrorIs(t, err, payment.ErrOrderNotPayable)
+}
+
+// failingSettler settles the voucher on the settlement transaction and then
+// fails, standing in for a used_count failure after the usage row was written.
+type failingSettler struct{ inner *voucher.Service }
+
+func (f failingSettler) SettleTx(ctx context.Context, q voucher.SettleQueries, tenantID pgtype.UUID, code string, orderID, userID pgtype.UUID, amount int64) error {
+	if err := f.inner.SettleTx(ctx, q, tenantID, code, orderID, userID, amount); err != nil {
+		return err
+	}
+	return errors.New("voucher settlement failed after writing")
+}
+
+// withVoucher applies a fresh voucher of the env tenant to the order and
+// returns a function that reports its usage rows and used_count.
+func (e *webhookEnv) withVoucher(t *testing.T, orderID pgtype.UUID) func() string {
+	t.Helper()
+	code := "IT-VOUCHER-" + fx.RandSuffix()
+	ctx := context.Background()
+	_, err := e.d.Pool.Exec(ctx, `INSERT INTO vouchers (code, value, tenant_id) VALUES ($1, 500, $2)`, code, e.tenant)
+	require.NoError(t, err)
+	// Registered after the fixture's cleanup, so it runs first: the tenant
+	// cannot be deleted while it owns a voucher.
+	t.Cleanup(func() {
+		_, _ = e.d.Pool.Exec(context.Background(), `DELETE FROM voucher_usages WHERE order_id = $1`, orderID)
+		_, _ = e.d.Pool.Exec(context.Background(), `DELETE FROM vouchers WHERE code = $1 AND tenant_id = $2`, code, e.tenant)
+	})
+	_, err = e.d.Pool.Exec(ctx, `UPDATE orders SET applied_voucher_code = $2, pricing_discount = 500 WHERE id = $1`, orderID, code)
+	require.NoError(t, err)
+	return func() string {
+		return fmt.Sprintf("usages=%d used_count=%d",
+			e.d.Int(`SELECT count(*) FROM voucher_usages WHERE order_id = $1`, orderID),
+			e.d.Int(`SELECT used_count FROM vouchers WHERE code = $1 AND tenant_id = $2`, code, e.tenant))
+	}
+}
+
+// The voucher is settled on the webhook's settlement transaction: a PAID
+// delivery records one usage, and a duplicate delivery adds nothing.
+func TestWebhookIntegration_PaidSettlesVoucherOnce(t *testing.T) {
+	e := newWebhookEnv(t)
+	e.h.Voucher = &voucher.Service{Q: e.h.Q}
+	r := chi.NewRouter()
+	r.Post("/webhooks/payment/{provider}", e.h.Handle)
+	e.router = r
+	o := e.order(dbgen.OrderStatusPENDINGPAYMENT, dbgen.PaymentStatusPENDING, dbgen.InventoryReservationStatusRESERVED)
+	state := e.withVoucher(t, o.ID)
+	require.Equal(t, http.StatusNoContent, e.post(t, o.ID, "PAID", 1))
+	require.Equal(t, http.StatusNoContent, e.post(t, o.ID, "PAID", 2))
+	require.Equal(t, "PAID", e.d.OrderStatus(o.ID))
+	require.Equal(t, "usages=1 used_count=1", state())
+}
+
+// A voucher failure rolls the whole settlement back, including the usage row
+// the settler already wrote: the order stays payable and the provider retry
+// (the replay key is released on the 500) can settle it.
+func TestWebhookIntegration_VoucherFailureRollsBackSettlement(t *testing.T) {
+	e := newWebhookEnv(t)
+	e.h.Voucher = failingSettler{inner: &voucher.Service{Q: e.h.Q}}
+	r := chi.NewRouter()
+	r.Post("/webhooks/payment/{provider}", e.h.Handle)
+	e.router = r
+	o := e.order(dbgen.OrderStatusPENDINGPAYMENT, dbgen.PaymentStatusPENDING, dbgen.InventoryReservationStatusRESERVED)
+	state := e.withVoucher(t, o.ID)
+	require.Equal(t, http.StatusInternalServerError, e.post(t, o.ID, "PAID", 1))
+	require.Equal(t, "PENDING_PAYMENT", e.d.OrderStatus(o.ID))
+	require.Equal(t, "PENDING", e.d.PaymentStatus(o.PaymentID))
+	require.Equal(t, "RESERVED", e.d.ReservationStatus(o.ReservationIDs[0]))
+	require.Equal(t, "usages=0 used_count=0", state())
+	require.Equal(t, 0, e.d.Events(o.ID, events.TopicOrderPaid))
 }

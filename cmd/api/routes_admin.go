@@ -24,7 +24,8 @@ import (
 // adminDeps carries the middlewares and handlers mounted under /admin and
 // /analytics. A nil Audit (or AnalyticsAudit) means auditing is not installed
 // on that group; a nil Idempotency leaves the refund route without the
-// Idempotency-Key middleware.
+// Idempotency-Key middleware; a nil MarkRefundedAudit leaves the mark-refunded
+// route without its route-specific audit entry (payment.mark_refunded).
 type adminDeps struct {
 	RequireAuth    func(http.Handler) http.Handler
 	Membership     func(http.Handler) http.Handler
@@ -32,6 +33,10 @@ type adminDeps struct {
 	Audit          func(http.Handler) http.Handler
 	AnalyticsAudit func(http.Handler) http.Handler
 	Idempotency    func(http.Handler) http.Handler
+	// MarkRefundedAudit wraps POST /payments/{id}/mark-refunded with
+	// admin.RefundAuditCarrier and its own audit entry, whose metadata holds
+	// the tenant, order and amount (audit_logs has no tenant_id column).
+	MarkRefundedAudit func(http.Handler) http.Handler
 
 	Vouchers       *voucher.Handler
 	Campaigns      *campaign.Handler
@@ -111,6 +116,15 @@ func registerAdminRoutes(a chi.Router, d adminDeps) {
 	// PAID), which PATCH /status can never do; it is a money operation, so it
 	// takes the same permission as refunds (owner, admin, manager).
 	a.Method(post, "/orders/{id}/confirm-payment", rbac.Require(rbac.PermRefundsWrite, d.Payments.AdminConfirmPayment))
+	// Refund-needed payments (late payments: PAID for an order that is no
+	// longer payable). Manual operations: no provider refund is triggered.
+	// Both take the refund permission, like the other money operations.
+	a.Method(get, "/payments/refund-needed", rbac.Require(rbac.PermRefundsWrite, d.AdminOrders.ListRefundNeeded))
+	markRefunded := a
+	if d.MarkRefundedAudit != nil {
+		markRefunded = a.With(d.MarkRefundedAudit)
+	}
+	markRefunded.Method(post, "/payments/{id}/mark-refunded", rbac.Require(rbac.PermRefundsWrite, d.AdminOrders.MarkRefunded))
 
 	// Customers, inventory, returns and support.
 	a.Method(get, "/customers", rbac.Require(rbac.PermCustomersRead, d.Platform.Customers))

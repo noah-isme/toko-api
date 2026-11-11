@@ -80,8 +80,9 @@ func (h *Handler) Intent(w http.ResponseWriter, r *http.Request) {
 	}
 	payment, err := h.Svc.CreateIntent(r.Context(), req.OrderID, order.PricingTotal, req.Channel, h.Svc.CallbackBaseURL)
 	if err != nil {
-		if errors.Is(err, ErrOrderNotPayable) {
-			common.JSONError(w, http.StatusConflict, "INVALID_STATE", "order is no longer pending payment", nil)
+		var appErr *common.AppError
+		if errors.As(err, &appErr) {
+			common.JSONError(w, appErr.HTTPStatus, appErr.Code, appErr.Message, nil)
 			return
 		}
 		status := http.StatusBadRequest

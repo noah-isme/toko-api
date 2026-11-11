@@ -102,6 +102,10 @@ func (m *mockQueries) CreateShipment(ctx context.Context, arg dbgen.CreateShipme
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	key := uuidFromPG(arg.OrderID).String()
+	// Mirrors the INSERT ... SELECT FROM orders: no order, no row.
+	if _, ok := m.orders[key]; !ok {
+		return dbgen.CreateShipmentRow{}, pgx.ErrNoRows
+	}
 	if _, exists := m.shipments[key]; exists {
 		return dbgen.CreateShipmentRow{}, errors.New("shipment exists")
 	}

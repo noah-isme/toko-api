@@ -13,22 +13,27 @@ Webhooks are public endpoints invoked by external payment gateways and shipping 
 ```http
 POST /api/v1/webhooks/payment/{provider}
 Content-Type: application/json
-X-Signature: <provider-signature>
 ```
 
-The `{provider}` path parameter is the configured payment provider key (e.g. `midtrans`, `xendit`). The request body and signature header are provider-specific.
+The `{provider}` path parameter is the payment provider key (`midtrans`, `xendit`, or `stub`). The request body and authentication are provider-specific. The route is exempt from bearer auth and CSRF.
 
-**Example (Midtrans):**
+**Midtrans** does not send a signature header; the signature is the `signature_key` field of the body. The required body fields are `order_id`, `status_code`, `gross_amount`, `signature_key` and `transaction_status`:
 
 ```json
 {
   "transaction_id": "xxx",
-  "order_id": "ORD-20251207-001",
+  "order_id": "order-uuid",
   "payment_type": "bank_transfer",
   "transaction_status": "settlement",
-  "gross_amount": "21135000"
+  "status_code": "200",
+  "gross_amount": "21135000.00",
+  "signature_key": "<128 lowercase hex chars>"
 }
 ```
+
+`signature_key = SHA512(order_id + status_code + gross_amount + ServerKey)`, a plain SHA-512 digest (not an HMAC) over the concatenated strings exactly as they appear in the body, encoded as lowercase hex. A mismatch returns `401 INVALID_SIGNATURE`.
+
+**Xendit** authenticates with the `x-callback-token` header (compared with `XENDIT_CALLBACK_TOKEN`, falling back to `XENDIT_SECRET_KEY`).
 
 **Response:** `204 No Content`
 
@@ -42,11 +47,36 @@ Processing rules:
   `204` and emits nothing, so retries and duplicate callbacks (Midtrans `capture` + `settlement`)
   are idempotent.
 - `PAID` for a `PENDING_PAYMENT` order: order `PAID` through the status guard, reservations and
-  flash-sale quota committed, voucher settled, `order.paid` emitted once.
-- `PAID` for an `EXPIRED`/`CANCELLED` order: late-payment path (payment.md 6.5), `payment.late`.
+  flash-sale quota committed, voucher settled, `order.paid` emitted once. Voucher settlement (the
+  `voucher_usages` row and the `used_count` increment) runs inside the same transaction (vouchers
+  are last in the lock order), so a failed or rolled-back settlement leaves no voucher usage
+  behind; a voucher failure answers `500 SETTLEMENT_ERROR` and the provider retries.
+- `PAID` for an order that is no longer `PENDING_PAYMENT` (`EXPIRED`, `CANCELLED`, or a second
+  payment for a `PAID` order): late-payment path (payment.md 6.5). The payment is stored as `PAID`
+  because the money arrived, the order is left as it is (no stock or voucher settlement, no
+  `order.paid`), the ops-only `payment.late` event is emitted (no email in its payload) and the
+  response is still `204`. `GET /payments/{orderId}/status` then reports `REFUND_PENDING`; admins
+  list these payments with `GET /api/v1/admin/payments/refund-needed` ([admin 6.35](admin.md)) and,
+  after refunding at the provider, record it with `POST /api/v1/admin/payments/{id}/mark-refunded`
+  ([admin 6.36](admin.md)). Each late payment increments
+  `toko_payment_refund_needed_total{provider,reason="order_not_payable"}` (alert
+  `PaymentRefundNeeded`) and `toko_payment_late_total{provider}`.
+- Refund notifications (`REFUNDED`, `PARTIALLY_REFUNDED`), and any notification for a payment that
+  is already (partially) refunded, are recorded as `payment_events` only: the payment, order and
+  voucher are not touched and nothing is emitted. `REFUNDED` is therefore terminal; it is written
+  only by the admin refund flows (including mark-refunded).
 - `EXPIRED` for a pending order: order `EXPIRED`, stock released, `payment.expired` +
   `order.canceled`. `FAILED`: order `CANCELLED`, stock released, `payment.failed` + `order.canceled`.
   Stock is released only when this callback terminated the order.
+
+**`order.canceled` emitters.** Payloads carry `orderId`, `tenantId`, `status`, plus `userId` and
+`email` when the order has a customer. Events are emitted only after the change commits.
+
+| Emitter | `status` | Extra keys |
+|---------|----------|------------|
+| Payment webhook (`FAILED` / `EXPIRED` notification for a pending order) | payment status (`FAILED` / `EXPIRED`) | `paymentId` |
+| Checkout-expiry job (payment deadline + grace passed; see [checkout](checkout.md)) | `EXPIRED` | `paymentId?`, `orderNumber?`, `reason: "payment_deadline"`, `source: "worker"` |
+| Admin `PATCH /admin/orders/{id}/status` to `CANCELLED` | `CANCELLED` | `source: "admin"` |
 - Replay protection: the key `wh:<provider>:sha256(body)` is kept only when the request succeeded
   (2xx). After a failed request (4xx/5xx other than `409 REPLAY`) the provider's retry with the same
   body is processed again.
@@ -82,9 +112,15 @@ payment.md 6.4), `shipment.shipped`, `shipment.out_for_delivery`,
 ```http
 POST /api/v1/webhooks/shipping/{courier}
 Content-Type: application/json
+X-Webhook-Secret: <SHIPPING_WEBHOOK_SECRET>
 ```
 
 The `{courier}` path parameter identifies the shipping provider (e.g. `jne`, `sicepat`). The payload can be sent as JSON or as query parameters; the handler accepts both and merges them.
+
+**Authentication:** the courier must send the shared secret configured in `SHIPPING_WEBHOOK_SECRET` in the `X-Webhook-Secret` header (compared in constant time). The check runs before replay protection and before any database work.
+
+- Secret configured, header missing or different: `401 UNAUTHORIZED`.
+- Secret not configured: the request is accepted only when `APP_ENV=development` (the API logs a warning for every such request); in every other environment it is rejected with `401 UNAUTHORIZED` (fail closed). The API also logs a startup warning whenever the secret is unset, because `APP_ENV` defaults to `development`.
 
 **Request body (JSON):**
 
@@ -138,7 +174,7 @@ On success the backend appends a shipment event and updates the shipment status.
 }
 ```
 
-Common error codes: `INTERNAL`, `BAD_REQUEST`, `REPLAY`, `NOT_FOUND`, `INVALID_STATE`, `INTERNAL`.
+Common error codes: `UNAUTHORIZED` (401, missing or wrong `X-Webhook-Secret`), `BAD_REQUEST`, `REPLAY`, `NOT_FOUND`, `INVALID_STATE`, `INTERNAL`.
 
 ---
 

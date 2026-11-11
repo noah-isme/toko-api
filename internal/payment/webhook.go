@@ -30,6 +30,7 @@ import (
 	"github.com/noah-isme/backend-toko/internal/obs"
 	"github.com/noah-isme/backend-toko/internal/reservation"
 	"github.com/noah-isme/backend-toko/internal/tenant"
+	"github.com/noah-isme/backend-toko/internal/voucher"
 )
 
 // Webhook handles payment provider callbacks, including signature verification and settlement.
@@ -47,10 +48,16 @@ type Webhook struct {
 	Logger *zerolog.Logger
 }
 
-// VoucherSettler records voucher usage as part of order settlement.
+// VoucherSettler records voucher usage as part of order settlement, on the
+// settlement transaction's queries (q), so a rollback also undoes the usage
+// row and the used_count increment. *voucher.Service implements it.
 type VoucherSettler interface {
-	Settle(ctx context.Context, tenantID pgtype.UUID, code string, orderID pgtype.UUID, userID pgtype.UUID, amount int64) error
+	SettleTx(ctx context.Context, q voucher.SettleQueries, tenantID pgtype.UUID, code string, orderID pgtype.UUID, userID pgtype.UUID, amount int64) error
 }
+
+// refundReasonOrderNotPayable labels toko_payment_refund_needed_total for a
+// late payment (PAID for an order that is no longer PENDING_PAYMENT).
+const refundReasonOrderNotPayable = "order_not_payable"
 
 // webhookError is a handled failure that maps to an HTTP error response.
 type webhookError struct {
@@ -389,7 +396,9 @@ func (h Webhook) settlePaid(ctx context.Context, q *dbgen.Queries, order dbgen.O
 			if amount < 0 {
 				amount = 0
 			}
-			if err := h.Voucher.Settle(ctx, order.TenantID, code, order.ID, order.UserID, amount); err != nil {
+			// On the settlement transaction (vouchers are last in the lock
+			// order): a failure rolls back the whole settlement.
+			if err := h.Voucher.SettleTx(ctx, q, order.TenantID, code, order.ID, order.UserID, amount); err != nil {
 				return false, nil, 0, fmt.Errorf("settle voucher: %w", err)
 			}
 		}
@@ -420,6 +429,9 @@ func (h Webhook) emitCallbackEvents(ctx context.Context, providerLabel string, r
 		if obs.PaymentLateTotal != nil {
 			obs.PaymentLateTotal.WithLabelValues(providerLabel).Inc()
 		}
+		// Drives the PaymentRefundNeeded alert; the payment is listed by
+		// GET /admin/payments/refund-needed until it is marked refunded.
+		obs.IncPaymentRefundNeeded(providerLabel, refundReasonOrderNotPayable)
 		logger.Warn().
 			Str("order_id", cart.UUIDString(order.ID)).
 			Str("payment_id", cart.UUIDString(res.payment.ID)).

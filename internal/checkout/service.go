@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/rs/zerolog"
 
 	"github.com/noah-isme/backend-toko/internal/cart"
 	"github.com/noah-isme/backend-toko/internal/common"
@@ -22,7 +23,6 @@ import (
 	"github.com/noah-isme/backend-toko/internal/events"
 	"github.com/noah-isme/backend-toko/internal/payment"
 	"github.com/noah-isme/backend-toko/internal/pricing"
-	"github.com/noah-isme/backend-toko/internal/reservation"
 	"github.com/noah-isme/backend-toko/internal/tenant"
 )
 
@@ -110,6 +110,34 @@ type Service struct {
 	Currency                string
 	Events                  *events.Bus
 	InventoryReservationTTL time.Duration
+	// Logger is optional; nil disables checkout warnings.
+	Logger *zerolog.Logger
+}
+
+// intentCreator is the slice of *payment.Service that checkout needs.
+type intentCreator interface {
+	CreateIntent(ctx context.Context, orderID string, amount int64, channel, cbBase string) (dbgen.Payment, error)
+}
+
+// attachPaymentIntent asks the provider for a payment intent and copies its
+// redirect URL and expiry into out. A provider error is logged, not returned:
+// the order stays pending_payment with an empty paymentUrl and a nil
+// paymentExpiry, and the customer can retry via POST /payments/intent.
+func attachPaymentIntent(ctx context.Context, creator intentCreator, logger *zerolog.Logger, out *Output, amount int64, method string) {
+	pay, err := creator.CreateIntent(ctx, out.OrderID, amount, method, "")
+	if err != nil {
+		if logger != nil {
+			logger.Warn().Err(err).Str("orderId", out.OrderID).Msg("checkout: payment intent not created; customer can retry via POST /payments/intent")
+		}
+		return
+	}
+	if pay.RedirectUrl.Valid {
+		out.PaymentURL = pay.RedirectUrl.String
+	}
+	if pay.ExpiresAt.Valid {
+		t := pay.ExpiresAt.Time
+		out.PaymentExpiry = &t
+	}
 }
 
 func (s *Service) Create(ctx context.Context, userID *string, in Input) (Output, error) {
@@ -201,24 +229,14 @@ func (s *Service) Create(ctx context.Context, userID *string, in Input) (Output,
 		CreatedAt:     order.CreatedAt.Time,
 	}
 
+	// A provider failure leaves the order PENDING_PAYMENT with an empty
+	// paymentUrl, per docs/contracts/checkout.md: the customer retries via
+	// POST /payments/intent. The reserved stock is not stranded: an order
+	// without a payment is expired once created_at + PAYMENT_INTENT_EXPIRES_MIN (plus
+	// grace) has passed by the checkout-expiry job (internal/jobs), which
+	// releases its stock.
 	if s.PaymentSvc != nil {
-		pay, perr := s.PaymentSvc.CreateIntent(ctx, out.OrderID, int64(summary.Total), in.PaymentMethod, "")
-		if perr != nil {
-			// A provider outage must not strand the reserved stock. The cleanup
-			// takes the order lock and the status guard, so it cannot cancel an
-			// order that a concurrent webhook or expiry already settled.
-			if cleanupErr := s.cancelUnpayableOrder(ctx, order.ID); cleanupErr != nil {
-				return Output{}, errors.Join(fmt.Errorf("create payment intent: %w", perr), cleanupErr)
-			}
-			return Output{}, fmt.Errorf("create payment intent: %w", perr)
-		}
-		if pay.RedirectUrl.Valid {
-			out.PaymentURL = pay.RedirectUrl.String
-		}
-		if pay.ExpiresAt.Valid {
-			t := pay.ExpiresAt.Time
-			out.PaymentExpiry = &t
-		}
+		attachPaymentIntent(ctx, s.PaymentSvc, s.Logger, &out, int64(summary.Total), in.PaymentMethod)
 	}
 
 	if s.Events != nil {
@@ -405,33 +423,6 @@ func (s *Service) createOrderTx(ctx context.Context, tID, cID, uID pgtype.UUID, 
 		return zeroOrder, "", zeroSummary, err
 	}
 	return order, orderNumber, summary, nil
-}
-
-// cancelUnpayableOrder cancels an order whose payment intent could not be
-// created and returns its stock. It locks the order and goes through the
-// status guard, so an order that is no longer PENDING_PAYMENT is left alone.
-func (s *Service) cancelUnpayableOrder(ctx context.Context, orderID pgtype.UUID) error {
-	return txretry.Run(ctx, txretry.DefaultAttempts, func(ctx context.Context) error {
-		tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
-		if err != nil {
-			return err
-		}
-		defer func() { _ = tx.Rollback(ctx) }()
-		qtx := s.Q.WithTx(tx)
-		if _, err := qtx.GetOrderByIDForUpdate(ctx, orderID); err != nil {
-			return fmt.Errorf("lock order: %w", err)
-		}
-		if _, err := qtx.UpdateOrderStatusIfAllowed(ctx, dbgen.UpdateOrderStatusIfAllowedParams{ID: orderID, Status: dbgen.OrderStatusCANCELLED}); err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return nil
-			}
-			return fmt.Errorf("cancel order: %w", err)
-		}
-		if _, err := reservation.ReleaseOrder(ctx, qtx, orderID, dbgen.InventoryReservationStatusRELEASED); err != nil {
-			return err
-		}
-		return tx.Commit(ctx)
-	})
 }
 
 // sortedByVariant returns the cart items ordered by variant id (bytewise, the

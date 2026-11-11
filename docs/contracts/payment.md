@@ -21,6 +21,11 @@ Authorization: Bearer <token>
 
 - `orderId` is required and must be a valid order belonging to the authenticated user.
 - `channel` is optional and is passed to the configured payment provider.
+- `Idempotency-Key` (header) is optional. Recommended value: `payment-intent:<orderId>:<uuid>`, stable while one attempt is in flight and regenerated for the next attempt.
+- Same key while the first request is still in flight, or after it succeeded (status < 400): `409 IDEMPOTENT_REPLAY` (`{"error":{"code":"IDEMPOTENT_REPLAY","message":"duplicate request"}}`); the handler does not run again. The key is kept for `IDEMPOTENCY_TTL_SEC` (default 600 s).
+- A non-2xx response (or a server panic) releases the key, so a retry with the same key reaches the handler again.
+- If the idempotency store (Redis) is unavailable the request is served **without** idempotency rather than failing (fail open; logged and counted in `toko_idempotency_fail_open_total`).
+- The server key is the hash of the header value only (not scoped to user, tenant or path), so clients must make keys unique, e.g. `<purpose>:<resourceId>:<uuid>`.
 
 **Response:** `200 OK`
 
@@ -49,11 +54,19 @@ Authorization: Bearer <token>
 }
 ```
 
-Common error codes: `UNAUTHORIZED`, `BAD_REQUEST`, `NOT_FOUND`, `INTENT_FAILED`, `INVALID_STATE`.
+Common error codes: `UNAUTHORIZED`, `BAD_REQUEST`, `NOT_FOUND`, `INTENT_FAILED`, `RESERVATION_EXPIRED`, `ORDER_NOT_PAYABLE`, `INTENT_IN_PROGRESS`, `IDEMPOTENT_REPLAY`.
 
-- `409 INVALID_STATE` (`"order is no longer pending payment"`): the order is not `pending_payment`
-  (it expired, was cancelled or was paid), including when that happened while the provider call
-  was in flight. No payment link is returned; refresh the order.
+The backend checks that the order can still take a payment, both before the provider call and again under the order row lock when the new intent is stored (so an order that expired, was cancelled or was paid while the provider call was in flight gets no live payment link). These conflicts are returned as `409 Conflict` (same `error` envelope); no payment is stored:
+
+| HTTP | Code | Meaning |
+|------|------|---------|
+| 409 | `RESERVATION_EXPIRED` | The order is `expired`: its payment deadline (plus grace) passed and the checkout-expiry job, or a provider-reported expiry, released its stock. The customer must order again. |
+| 409 | `ORDER_NOT_PAYABLE` | The order is not `pending_payment` for another reason (already paid, cancelled, ...). |
+| 409 | `IDEMPOTENT_REPLAY` | A request with the same `Idempotency-Key` is still in flight or already succeeded. The handler did not run; an intent created by the first request is still valid. |
+| 409 | `INTENT_IN_PROGRESS` | Another request is creating the intent for this order and did not finish within the lock wait (about 20 s). No changes are made; retry after a few seconds (the retry reuses that request's intent). |
+
+**Concurrency.** Everything from the order reload to the payment insert runs under a per-order Redis lock (`lock:payment-intent:<tenant>:<orderId>`, TTL `LOCK_TTL_SEC`, default 45 s; wait up to 20 s = provider timeout 15 s + 5 s). Two concurrent calls for the same order therefore produce one `PENDING` payment: the second waits and reuses it. If Redis itself fails, the call proceeds **without** the lock (fail open: the behaviour before the lock existed, so a Redis outage never blocks checkout); the API logs a warning and increments `toko_lock_fail_open_total{scope="payment_intent"}`.
+
 - `expiresAt` is the provider's own deadline. Midtrans Snap transactions are created with an
   explicit expiry equal to `PAYMENT_INTENT_EXPIRES_MIN` (default 15 minutes, rounded up to whole
   minutes) for **every** method, including virtual account and bank transfer, so the customer
@@ -85,7 +98,8 @@ Authorization: Bearer <token>
 **Status values:**
 
 - `PENDING` — no successful payment yet
-- `PAID` — payment settled
+- `PAID` — payment settled and the order is `paid` (or later in fulfilment)
+- `REFUND_PENDING` — the provider reported the payment as paid, but the order could not be settled (a late payment: the order had already expired or been cancelled). The money was received and must be refunded manually; see `payment.late` in [webhooks](webhooks.md). Admins list these payments with `GET /api/v1/admin/payments/refund-needed` ([admin 6.35](admin.md)); after the refund is made at the provider, `POST /api/v1/admin/payments/{id}/mark-refunded` ([admin 6.36](admin.md)) records it and the consolidated status becomes `REFUNDED`
 - `FAILED` — payment failed or order was cancelled
 - `EXPIRED` — payment intent expired, or the order expired (order status `EXPIRED`)
 - `PARTIALLY_REFUNDED` — part of the paid amount was refunded
