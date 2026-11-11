@@ -116,9 +116,9 @@ func TestUpdateOrderStatusIfAllowedQuery(t *testing.T) {
 	}
 }
 
-// patchStatus drives AdminHandler.PatchStatus through a chi router with the
+// patchStatusIT drives AdminHandler.PatchStatus through a chi router with the
 // tenant set in the request context exactly as the tenant middleware does.
-func patchStatus(t *testing.T, h *AdminHandler, tenantID, orderID uuid.UUID, body string) *httptest.ResponseRecorder {
+func patchStatusIT(t *testing.T, h *AdminHandler, tenantID, orderID uuid.UUID, body string) *httptest.ResponseRecorder {
 	t.Helper()
 	r := chi.NewRouter()
 	r.Patch("/orders/{id}/status", h.PatchStatus)
@@ -135,7 +135,7 @@ func TestPatchStatusSameTenant(t *testing.T) {
 	orderID := newStatusOrder(t, pool, tenantID, "PAID")
 
 	h := &AdminHandler{Q: dbgen.New(pool)}
-	rr := patchStatus(t, h, tenantID, orderID, `{"status":"PACKED"}`)
+	rr := patchStatusIT(t, h, tenantID, orderID, `{"status":"PACKED"}`)
 	if rr.Code != http.StatusNoContent {
 		t.Fatalf("status code = %d, want 204; body %s", rr.Code, rr.Body.String())
 	}
@@ -151,7 +151,7 @@ func TestPatchStatusCrossTenantIsNotFound(t *testing.T) {
 	orderID := newStatusOrder(t, pool, owner, "PAID")
 
 	h := &AdminHandler{Q: dbgen.New(pool)}
-	rr := patchStatus(t, h, intruder, orderID, `{"status":"PACKED"}`)
+	rr := patchStatusIT(t, h, intruder, orderID, `{"status":"PACKED"}`)
 	if rr.Code != http.StatusNotFound {
 		t.Fatalf("status code = %d, want 404; body %s", rr.Code, rr.Body.String())
 	}
@@ -257,7 +257,7 @@ func TestAdminCancelPendingOrderReleasesReservations(t *testing.T) {
 
 	em := &recordingEmitter{}
 	h := &AdminHandler{Q: dbgen.New(pool), Pool: pool, Events: em}
-	rr := patchStatus(t, h, tenantID, f.orderID, `{"status":"CANCELLED"}`)
+	rr := patchStatusIT(t, h, tenantID, f.orderID, `{"status":"CANCELLED"}`)
 	if rr.Code != http.StatusNoContent {
 		t.Fatalf("status code = %d, want 204; body %s", rr.Code, rr.Body.String())
 	}
@@ -288,7 +288,7 @@ func TestAdminCancelPaidOrderKeepsCommittedStock(t *testing.T) {
 
 	em := &recordingEmitter{}
 	h := &AdminHandler{Q: dbgen.New(pool), Pool: pool, Events: em}
-	rr := patchStatus(t, h, tenantID, f.orderID, `{"status":"CANCELLED"}`)
+	rr := patchStatusIT(t, h, tenantID, f.orderID, `{"status":"CANCELLED"}`)
 	if rr.Code != http.StatusNoContent {
 		t.Fatalf("status code = %d, want 204; body %s", rr.Code, rr.Body.String())
 	}

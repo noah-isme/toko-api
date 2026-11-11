@@ -18,7 +18,6 @@ import (
 
 	"github.com/noah-isme/backend-toko/internal/common"
 	dbgen "github.com/noah-isme/backend-toko/internal/db/gen"
-	"github.com/noah-isme/backend-toko/internal/events"
 	"github.com/noah-isme/backend-toko/internal/lock"
 	"github.com/noah-isme/backend-toko/internal/tenant"
 )
@@ -129,12 +128,13 @@ func TestIntentLockConcurrentCreateIntentIntegration(t *testing.T) {
 	}
 }
 
-// TestIntentGuardExpiredEmitsOrderCanceledIntegration: CreateIntent on an
-// order whose only reservation expired returns 409 RESERVATION_EXPIRED,
-// cancels the order and records exactly one order.canceled domain event.
+// TestIntentRefusesNonPayableOrdersIntegration: CreateIntent on an EXPIRED
+// order (the checkout-expiry job released its stock) returns 409
+// RESERVATION_EXPIRED, on a PAID order 409 ORDER_NOT_PAYABLE; neither calls
+// the provider or writes a payment.
 //
-// Run: DATABASE_URL=... REDIS_URL=redis://localhost:6379 go test -tags integration ./internal/payment -run TestIntentGuardExpired
-func TestIntentGuardExpiredEmitsOrderCanceledIntegration(t *testing.T) {
+// Run: DATABASE_URL=... go test -tags integration ./internal/payment -run TestIntentRefusesNonPayable
+func TestIntentRefusesNonPayableOrdersIntegration(t *testing.T) {
 	dsn := os.Getenv("DATABASE_URL")
 	if dsn == "" {
 		t.Skip("DATABASE_URL must be set")
@@ -147,61 +147,48 @@ func TestIntentGuardExpiredEmitsOrderCanceledIntegration(t *testing.T) {
 	t.Cleanup(pool.Close)
 
 	suffix := uuid.NewString()[:8]
-	tenantID, productID, variantID, orderID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	tenantID := uuid.New()
 	t.Cleanup(func() {
-		for _, stmt := range []struct {
-			sql string
-			arg any
-		}{
-			{`DELETE FROM domain_events WHERE aggregate_id = $1`, orderID},
-			{`DELETE FROM orders WHERE tenant_id = $1`, tenantID},
-			{`DELETE FROM products WHERE tenant_id = $1`, tenantID},
-			{`DELETE FROM tenants WHERE id = $1`, tenantID},
-		} {
-			if _, err := pool.Exec(context.Background(), stmt.sql, stmt.arg); err != nil {
-				t.Errorf("cleanup %q: %v", stmt.sql, err)
+		for _, stmt := range []string{`DELETE FROM orders WHERE tenant_id = $1`, `DELETE FROM tenants WHERE id = $1`} {
+			if _, err := pool.Exec(context.Background(), stmt, tenantID); err != nil {
+				t.Errorf("cleanup %q: %v", stmt, err)
 			}
 		}
 	})
-	for _, s := range []struct {
-		sql  string
-		args []any
-	}{
-		{`INSERT INTO tenants (id, slug, name) VALUES ($1, $2, $3)`, []any{tenantID, "it-intent-guard-" + suffix, "intent guard integration " + suffix}},
-		{`INSERT INTO products (id, title, slug, price, tenant_id) VALUES ($1, 'Intent Guard IT', $2, 1000, $3)`, []any{productID, "it-intent-guard-" + suffix, tenantID}},
-		{`INSERT INTO product_variants (id, product_id, price, stock) VALUES ($1, $2, 1000, 10)`, []any{variantID, productID}},
-		{`INSERT INTO orders (id, status, pricing_subtotal, pricing_total, tenant_id) VALUES ($1, 'PENDING_PAYMENT', 2000, 2000, $2)`, []any{orderID, tenantID}},
-		{`INSERT INTO inventory_reservations (id, tenant_id, order_id, product_id, variant_id, qty, status, expires_at) VALUES ($1, $2, $3, $4, $5, 2, 'RESERVED', now() - interval '1 minute')`, []any{uuid.New(), tenantID, orderID, productID, variantID}},
-	} {
-		if _, err := pool.Exec(ctx, s.sql, s.args...); err != nil {
-			t.Fatalf("setup %q: %v", s.sql, err)
-		}
+	if _, err := pool.Exec(ctx, `INSERT INTO tenants (id, slug, name) VALUES ($1, $2, $3)`, tenantID, "it-intent-guard-"+suffix, "intent guard integration "+suffix); err != nil {
+		t.Fatalf("insert tenant: %v", err)
 	}
-
 	queries := dbgen.New(pool)
 	logger := zerolog.New(zerolog.NewTestWriter(t))
-	svc := &Service{
-		Q:        queries,
-		Pool:     pool,
-		Provider: &countingProvider{},
-		Logger:   &logger,
-		Events:   &events.Bus{Store: queries},
-	}
-	_, err = svc.CreateIntent(tenant.WithTenant(ctx, tenantID.String()), orderID.String(), 2000, "bank_transfer", "")
-	var appErr *common.AppError
-	if !errors.As(err, &appErr) || appErr.Code != CodeReservationExpired || appErr.HTTPStatus != http.StatusConflict {
-		t.Fatalf("CreateIntent err = %v, want 409 RESERVATION_EXPIRED", err)
-	}
-
-	var status string
-	var eventCount int
-	if err := pool.QueryRow(ctx, `SELECT status::text FROM orders WHERE id = $1`, orderID).Scan(&status); err != nil {
-		t.Fatalf("read order: %v", err)
-	}
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM domain_events WHERE topic = 'order.canceled' AND aggregate_id = $1`, orderID).Scan(&eventCount); err != nil {
-		t.Fatalf("count events: %v", err)
-	}
-	if status != "CANCELLED" || eventCount != 1 {
-		t.Fatalf("order status = %s, order.canceled events = %d; want CANCELLED and 1", status, eventCount)
+	for _, tc := range []struct {
+		status, wantCode string
+	}{
+		{"EXPIRED", CodeReservationExpired},
+		{"PAID", CodeOrderNotPayable},
+		{"CANCELLED", CodeOrderNotPayable},
+	} {
+		t.Run(tc.status, func(t *testing.T) {
+			orderID := uuid.New()
+			if _, err := pool.Exec(ctx, `INSERT INTO orders (id, status, pricing_subtotal, pricing_total, tenant_id) VALUES ($1, $2::order_status, 2000, 2000, $3)`, orderID, tc.status, tenantID); err != nil {
+				t.Fatalf("insert order: %v", err)
+			}
+			provider := &countingProvider{}
+			svc := &Service{Q: queries, Pool: pool, Provider: provider, Logger: &logger}
+			_, err := svc.CreateIntent(tenant.WithTenant(ctx, tenantID.String()), orderID.String(), 2000, "bank_transfer", "")
+			var appErr *common.AppError
+			if !errors.As(err, &appErr) || appErr.Code != tc.wantCode || appErr.HTTPStatus != http.StatusConflict {
+				t.Fatalf("CreateIntent err = %v, want 409 %s", err, tc.wantCode)
+			}
+			if !errors.Is(err, ErrOrderNotPayable) {
+				t.Fatalf("err = %v, want it to wrap ErrOrderNotPayable", err)
+			}
+			var payments int
+			if err := pool.QueryRow(ctx, `SELECT count(*) FROM payments WHERE order_id = $1`, orderID).Scan(&payments); err != nil {
+				t.Fatalf("count payments: %v", err)
+			}
+			if n := provider.calls.Load(); n != 0 || payments != 0 {
+				t.Fatalf("provider calls = %d, payments = %d; want 0 and 0", n, payments)
+			}
+		})
 	}
 }

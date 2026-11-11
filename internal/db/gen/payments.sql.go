@@ -28,7 +28,7 @@ INSERT INTO payments (
 )
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now(), now(), $9, $10)
 RETURNING id, order_id, provider, status, provider_payload, created_at, updated_at, channel, intent_token, redirect_url, amount,
-          expires_at, tenant_id
+          expires_at, tenant_id, refunded_amount
 `
 
 type CreatePaymentParams struct {
@@ -72,32 +72,45 @@ func (q *Queries) CreatePayment(ctx context.Context, arg CreatePaymentParams) (P
 		&i.Amount,
 		&i.ExpiresAt,
 		&i.TenantID,
+		&i.RefundedAmount,
 	)
 	return i, err
 }
 
-const expirePendingPaymentsByOrder = `-- name: ExpirePendingPaymentsByOrder :exec
+const expirePendingPaymentsByOrder = `-- name: ExpirePendingPaymentsByOrder :many
 UPDATE payments
 SET status = 'EXPIRED',
     updated_at = now()
-WHERE tenant_id = $1
-  AND order_id = $2
+WHERE order_id = $1
   AND status = 'PENDING'
+RETURNING id
 `
 
-type ExpirePendingPaymentsByOrderParams struct {
-	TenantID pgtype.UUID `json:"tenant_id"`
-	OrderID  pgtype.UUID `json:"order_id"`
-}
-
-func (q *Queries) ExpirePendingPaymentsByOrder(ctx context.Context, arg ExpirePendingPaymentsByOrderParams) error {
-	_, err := q.db.Exec(ctx, expirePendingPaymentsByOrder, arg.TenantID, arg.OrderID)
-	return err
+// Expires every still-pending intent of an order (superseded intents
+// included). Callers hold the order row lock.
+func (q *Queries) ExpirePendingPaymentsByOrder(ctx context.Context, orderID pgtype.UUID) ([]pgtype.UUID, error) {
+	rows, err := q.db.Query(ctx, expirePendingPaymentsByOrder, orderID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []pgtype.UUID
+	for rows.Next() {
+		var id pgtype.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const getLatestPaymentByOrder = `-- name: GetLatestPaymentByOrder :one
 SELECT id, order_id, provider, status, provider_payload, created_at, updated_at, channel, intent_token, redirect_url, amount,
-       expires_at, tenant_id
+       expires_at, tenant_id, refunded_amount
 FROM payments
 WHERE order_id = $1
 ORDER BY created_at DESC
@@ -121,45 +134,7 @@ func (q *Queries) GetLatestPaymentByOrder(ctx context.Context, orderID pgtype.UU
 		&i.Amount,
 		&i.ExpiresAt,
 		&i.TenantID,
-	)
-	return i, err
-}
-
-const getLatestPaymentByOrderForTenant = `-- name: GetLatestPaymentByOrderForTenant :one
-SELECT id, order_id, provider, status, provider_payload, created_at, updated_at, channel, intent_token, redirect_url, amount,
-       expires_at, tenant_id
-FROM payments
-WHERE tenant_id = $1
-  AND order_id = $2
-ORDER BY created_at DESC
-LIMIT 1
-FOR UPDATE
-`
-
-type GetLatestPaymentByOrderForTenantParams struct {
-	TenantID pgtype.UUID `json:"tenant_id"`
-	OrderID  pgtype.UUID `json:"order_id"`
-}
-
-// Tenant-scoped, locking variant of GetLatestPaymentByOrder. Taken after the
-// order's reservations and before the order row (global lock order).
-func (q *Queries) GetLatestPaymentByOrderForTenant(ctx context.Context, arg GetLatestPaymentByOrderForTenantParams) (Payment, error) {
-	row := q.db.QueryRow(ctx, getLatestPaymentByOrderForTenant, arg.TenantID, arg.OrderID)
-	var i Payment
-	err := row.Scan(
-		&i.ID,
-		&i.OrderID,
-		&i.Provider,
-		&i.Status,
-		&i.ProviderPayload,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.Channel,
-		&i.IntentToken,
-		&i.RedirectUrl,
-		&i.Amount,
-		&i.ExpiresAt,
-		&i.TenantID,
+		&i.RefundedAmount,
 	)
 	return i, err
 }

@@ -1,10 +1,13 @@
 package checkout
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -14,7 +17,9 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/noah-isme/backend-toko/internal/cart"
+	"github.com/noah-isme/backend-toko/internal/common"
 	dbgen "github.com/noah-isme/backend-toko/internal/db/gen"
+	"github.com/noah-isme/backend-toko/internal/db/txretry"
 	"github.com/noah-isme/backend-toko/internal/events"
 	"github.com/noah-isme/backend-toko/internal/payment"
 	"github.com/noah-isme/backend-toko/internal/pricing"
@@ -198,35 +203,111 @@ func (s *Service) Create(ctx context.Context, userID *string, in Input) (Output,
 		"cost":    in.ShippingCost,
 	})
 
-	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	var (
+		order       dbgen.Order
+		orderNumber string
+		summary     pricing.Summary
+	)
+	// The transaction is retried when PostgreSQL picks it as a deadlock victim
+	// so a concurrent expiry or settlement never fails the customer's checkout.
+	err = txretry.Run(ctx, txretry.DefaultAttempts, func(ctx context.Context) error {
+		var txErr error
+		order, orderNumber, summary, txErr = s.createOrderTx(ctx, tID, cID, uID, in, shippingAddress, shippingOption)
+		return txErr
+	})
 	if err != nil {
 		return Output{}, err
+	}
+
+	out := Output{
+		OrderID:       cart.UUIDString(order.ID),
+		OrderNumber:   orderNumber,
+		Status:        strings.ToLower(string(order.Status)),
+		Total:         int64(summary.Total),
+		Currency:      s.Currency,
+		PaymentMethod: in.PaymentMethod,
+		CreatedAt:     order.CreatedAt.Time,
+	}
+
+	// A provider failure leaves the order PENDING_PAYMENT with an empty
+	// paymentUrl, per docs/contracts/checkout.md: the customer retries via
+	// POST /payments/intent. The reserved stock is not stranded: an order
+	// without a payment is expired once created_at + PAYMENT_INTENT_EXPIRES_MIN (plus
+	// grace) has passed by the checkout-expiry job (internal/jobs), which
+	// releases its stock.
+	if s.PaymentSvc != nil {
+		attachPaymentIntent(ctx, s.PaymentSvc, s.Logger, &out, int64(summary.Total), in.PaymentMethod)
+	}
+
+	if s.Events != nil {
+		user, _ := s.Q.GetUserByID(ctx, uID)
+		payload := map[string]any{
+			"orderId":     out.OrderID,
+			"orderNumber": out.OrderNumber,
+			"userId":      *userID,
+			"total":       summary.Total,
+		}
+		if user.Email != "" {
+			payload["email"] = user.Email
+		}
+		s.Events.EmitLogged(ctx, events.TopicOrderCreated, order.ID, payload)
+	}
+	return out, nil
+}
+
+// createOrderTx creates the order, its items and its stock/flash-sale
+// reservations in one transaction. Locks follow the global order documented in
+// internal/reservation: every product_variants row in ascending variant_id
+// first, then every flash_sale_items row in ascending id.
+func (s *Service) createOrderTx(ctx context.Context, tID, cID, uID pgtype.UUID, in Input, shippingAddress, shippingOption []byte) (dbgen.Order, string, pricing.Summary, error) {
+	var (
+		zeroOrder   dbgen.Order
+		zeroSummary pricing.Summary
+	)
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return zeroOrder, "", zeroSummary, err
 	}
 	defer func() {
 		_ = tx.Rollback(ctx)
 	}()
 	qtx := s.Q.WithTx(tx)
-	// Expire lapsed reservations and cancel their unpaid orders first. Only a
-	// failure to list them aborts this checkout; per-order failures are
-	// isolated in savepoints and logged.
-	swept, err := sweepExpiredReservations(ctx, newTxSweepQueries(s.Q, tx), s.Logger, tID, pgtype.UUID{}, 0)
-	if err != nil {
-		return Output{}, err
-	}
 
 	cartRow, err := qtx.GetCartByID(ctx, dbgen.GetCartByIDParams{ID: cID, TenantID: tID})
 	if err != nil {
-		return Output{}, err
+		return zeroOrder, "", zeroSummary, err
 	}
 	if cartRow.UserID.Valid && !cart.UUIDEqual(cartRow.UserID, uID) {
-		return Output{}, errors.New("cart does not belong to user")
+		return zeroOrder, "", zeroSummary, errors.New("cart does not belong to user")
 	}
 	items, err := qtx.ListCartItems(ctx, cID)
 	if err != nil {
-		return Output{}, err
+		return zeroOrder, "", zeroSummary, err
 	}
 	if len(items) == 0 {
-		return Output{}, errors.New("cart is empty")
+		return zeroOrder, "", zeroSummary, errors.New("cart is empty")
+	}
+	for _, it := range items {
+		if !it.VariantID.Valid {
+			return zeroOrder, "", zeroSummary, fmt.Errorf("product %s has no inventory variant", cart.UUIDString(it.ProductID))
+		}
+	}
+	// A line may have been added before its product was set to draft or
+	// archived: re-check every line's product inside the transaction so nothing
+	// is reserved or ordered for an unavailable product.
+	for _, it := range items {
+		prod, err := qtx.GetProductForCart(ctx, dbgen.GetProductForCartParams{ID: it.ProductID, TenantID: tID})
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return zeroOrder, "", zeroSummary, err
+		}
+		if errors.Is(err, pgx.ErrNoRows) || prod.Status != "published" {
+			return zeroOrder, "", zeroSummary, &common.AppError{
+				HTTPStatus: http.StatusConflict,
+				Code:       "PRODUCT_UNAVAILABLE",
+				Message:    fmt.Sprintf("%s is no longer available", it.Title),
+				Details:    map[string]any{"productId": cart.UUIDString(it.ProductID), "slug": it.Slug},
+			}
+		}
 	}
 	pricingItems := make([]pricing.Item, 0, len(items))
 	for _, it := range items {
@@ -243,7 +324,7 @@ func (s *Service) Create(ctx context.Context, userID *string, in Input) (Output,
 
 	orderNumber, err := nextOrderNumber(ctx, qtx, time.Now().UTC())
 	if err != nil {
-		return Output{}, err
+		return zeroOrder, "", zeroSummary, err
 	}
 
 	order, err := qtx.CreateOrder(ctx, dbgen.CreateOrderParams{
@@ -264,13 +345,8 @@ func (s *Service) Create(ctx context.Context, userID *string, in Input) (Output,
 		OrderNumber:        pgtype.Text{String: orderNumber, Valid: true},
 	})
 	if err != nil {
-		return Output{}, err
+		return zeroOrder, "", zeroSummary, err
 	}
-	reservationTTL := s.InventoryReservationTTL
-	if reservationTTL <= 0 {
-		reservationTTL = 15 * time.Minute
-	}
-	reservationExpiry := time.Now().Add(reservationTTL)
 	for _, it := range items {
 		if err := qtx.CreateOrderItem(ctx, dbgen.CreateOrderItemParams{
 			OrderID:   order.ID,
@@ -282,21 +358,22 @@ func (s *Service) Create(ctx context.Context, userID *string, in Input) (Output,
 			UnitPrice: it.UnitPrice,
 			Subtotal:  it.Subtotal,
 		}); err != nil {
-			return Output{}, err
-		}
-		if !it.VariantID.Valid {
-			return Output{}, fmt.Errorf("product %s has no inventory variant", cart.UUIDString(it.ProductID))
+			return zeroOrder, "", zeroSummary, err
 		}
 	}
-	// Reserve in variant_id order (order items above keep the cart order), the
-	// order every release path uses, so a concurrent sweep, guard or webhook
-	// locks product_variants rows in the same order as this checkout.
-	for _, it := range reservationOrder(items) {
+
+	reservationTTL := s.InventoryReservationTTL
+	if reservationTTL <= 0 {
+		reservationTTL = 15 * time.Minute
+	}
+	reservationExpiry := time.Now().Add(reservationTTL)
+	byVariant := sortedByVariant(items)
+	for _, it := range byVariant {
 		if _, err := qtx.ReserveVariantStock(ctx, dbgen.ReserveVariantStockParams{ID: it.VariantID, Qty: it.Qty}); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
-				return Output{}, fmt.Errorf("insufficient stock for %s", it.Title)
+				return zeroOrder, "", zeroSummary, fmt.Errorf("insufficient stock for %s", it.Title)
 			}
-			return Output{}, err
+			return zeroOrder, "", zeroSummary, err
 		}
 		if _, err := qtx.CreateInventoryReservation(ctx, dbgen.CreateInventoryReservationParams{
 			TenantID:  tID,
@@ -306,63 +383,57 @@ func (s *Service) Create(ctx context.Context, userID *string, in Input) (Output,
 			Qty:       it.Qty,
 			ExpiresAt: pgtype.Timestamptz{Time: reservationExpiry, Valid: true},
 		}); err != nil {
-			return Output{}, err
+			return zeroOrder, "", zeroSummary, err
 		}
+	}
+
+	var campaignIDs, productIDs []pgtype.UUID
+	for _, it := range byVariant {
 		if it.CampaignID.Valid {
-			if _, err := qtx.ReserveFlashSaleItem(ctx, dbgen.ReserveFlashSaleItemParams{
-				OrderID:    order.ID,
-				CampaignID: it.CampaignID,
-				ProductID:  it.ProductID,
-				TenantID:   tID,
-				Qty:        it.Qty,
-			}); err != nil {
-				if errors.Is(err, pgx.ErrNoRows) {
-					return Output{}, fmt.Errorf("flash sale stock unavailable for %s", it.Title)
-				}
-				return Output{}, err
+			campaignIDs = append(campaignIDs, it.CampaignID)
+			productIDs = append(productIDs, it.ProductID)
+		}
+	}
+	if len(campaignIDs) > 0 {
+		if _, err := qtx.LockFlashSaleItemsForCampaignProducts(ctx, dbgen.LockFlashSaleItemsForCampaignProductsParams{
+			CampaignIds: campaignIDs,
+			ProductIds:  productIDs,
+		}); err != nil {
+			return zeroOrder, "", zeroSummary, err
+		}
+	}
+	for _, it := range byVariant {
+		if !it.CampaignID.Valid {
+			continue
+		}
+		if _, err := qtx.ReserveFlashSaleItem(ctx, dbgen.ReserveFlashSaleItemParams{
+			OrderID:    order.ID,
+			CampaignID: it.CampaignID,
+			ProductID:  it.ProductID,
+			TenantID:   tID,
+			Qty:        it.Qty,
+		}); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return zeroOrder, "", zeroSummary, fmt.Errorf("flash sale stock unavailable for %s", it.Title)
 			}
+			return zeroOrder, "", zeroSummary, err
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return Output{}, err
+		return zeroOrder, "", zeroSummary, err
 	}
-	// The sweep's cancellations are durable now; announce them off the
-	// request path.
-	s.emitExpiredCancellationsAsync(ctx, tID, swept.Cancelled)
+	return order, orderNumber, summary, nil
+}
 
-	out := Output{
-		OrderID:       cart.UUIDString(order.ID),
-		OrderNumber:   orderNumber,
-		Status:        strings.ToLower(string(order.Status)),
-		Total:         int64(summary.Total),
-		Currency:      s.Currency,
-		PaymentMethod: in.PaymentMethod,
-		CreatedAt:     order.CreatedAt.Time,
-	}
-
-	// A provider failure leaves the order PENDING_PAYMENT with an empty
-	// paymentUrl, per docs/contracts/checkout.md: the customer retries via
-	// POST /payments/intent. The reserved stock is not stranded: reservations
-	// carry a TTL and expired ones are released by the sweep at the top of
-	// Create.
-	if s.PaymentSvc != nil {
-		attachPaymentIntent(ctx, s.PaymentSvc, s.Logger, &out, int64(summary.Total), in.PaymentMethod)
-	}
-
-	if s.Events != nil {
-		user, _ := s.Q.GetUserByID(ctx, uID)
-		payload := map[string]any{
-			"orderId":     out.OrderID,
-			"orderNumber": out.OrderNumber,
-			"userId":      *userID,
-			"total":       summary.Total,
-		}
-		if user.Email != "" {
-			payload["email"] = user.Email
-		}
-		_, _ = s.Events.Emit(ctx, events.TopicOrderCreated, order.ID, payload)
-	}
-	return out, nil
+// sortedByVariant returns the cart items ordered by variant id (bytewise, the
+// same order PostgreSQL uses for uuid), so stock rows are locked in ascending
+// variant_id like every release path.
+func sortedByVariant(items []dbgen.ListCartItemsRow) []dbgen.ListCartItemsRow {
+	out := append([]dbgen.ListCartItemsRow(nil), items...)
+	sort.SliceStable(out, func(i, j int) bool {
+		return bytes.Compare(out[i].VariantID.Bytes[:], out[j].VariantID.Bytes[:]) < 0
+	})
+	return out
 }
 
 // CreateDraft computes a checkout preview for the review step. It deliberately

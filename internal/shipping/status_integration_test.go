@@ -75,7 +75,7 @@ func TestShipmentCreateStatusIntegration(t *testing.T) {
 	tenantID, orderID := newShippingTenantOrder(t, pool)
 	ctx := tenant.WithTenant(context.Background(), tenantID.String())
 
-	if _, err := newShippingService(pool).Create(ctx, toPGUUID(orderID), "jne", "TRACK-IT"); err != nil {
+	if _, err := newShippingService(pool).Create(ctx, toPGUUID(tenantID), toPGUUID(orderID), "jne", "TRACK-IT"); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
 	var shipmentTenant uuid.UUID

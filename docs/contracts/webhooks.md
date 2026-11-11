@@ -1,8 +1,10 @@
 # Webhook Endpoints
 
-> **Last Updated:** 2026-08-07
+> **Last Updated:** 2026-10-25
 
 Webhooks are public endpoints invoked by external payment gateways and shipping couriers. They do **not** require a `Bearer` token; authentication is provider-specific (signature verification, API keys, etc.).
+
+> Outbound webhook endpoints (`/api/v1/admin/webhooks`) never receive the product alert topics `alert.back_in_stock` and `alert.price_drop`. Those events carry customer data and are only delivered as in-app notifications and email (see [Product Alerts](alerts.md)).
 
 ---
 
@@ -35,20 +37,49 @@ The `{provider}` path parameter is the payment provider key (`midtrans`, `xendit
 
 **Response:** `204 No Content`
 
-On success the backend updates the payment status and settles the order inside one transaction. Voucher settlement (the `voucher_usages` row and the `used_count` increment) runs inside that same transaction, so a failed or rolled-back settlement leaves no voucher usage behind; a voucher settlement failure answers `500 VOUCHER_SETTLEMENT_FAILED` and the provider retries. Lock order inside the transaction is reservations -> payment -> order -> voucher (the voucher row is locked last; no other voucher writer holds reservation/payment/order locks). The response body is empty. A duplicate delivery of the same body is answered `409 REPLAY` while its replay key is kept (the key is kept after a `204` and released after any error, so a provider retry of a failed delivery is processed).
+Processing rules:
 
-**Payment received for an order that cannot be settled.** When a `PAID` notification arrives and the order cannot move to `paid` (for example it was cancelled, or none of its stock reservations can be committed), the backend keeps the payment as `PAID` because the money arrived, but leaves the order as it is: no stock or voucher settlement and no `order.paid` event. It logs a warning (`payment received for non-payable order: refund needed`) and emits the `payment.refund_needed` event with payload `orderId`, `paymentId`, `amount`, `orderStatus` and `reason`. The response is still `204 No Content`. `GET /payments/{orderId}/status` then reports `REFUND_PENDING` and operations must refund the payment manually. A duplicate `PAID` delivery settles nothing and emits nothing.
+- The settlement transaction locks the order row first, so it serialises with the checkout-expiry
+  job, customer cancel, admin payment confirmation and intent creation.
+- Payment rows and `payment_events` change only on a real state transition: `PAID` is applied
+  unless the payment is already `PAID`/`REFUNDED`; `FAILED`/`EXPIRED` only replace `PENDING`;
+  `PENDING`/`REFUNDED` callbacks never overwrite anything. A callback that changes nothing returns
+  `204` and emits nothing, so retries and duplicate callbacks (Midtrans `capture` + `settlement`)
+  are idempotent.
+- `PAID` for a `PENDING_PAYMENT` order: order `PAID` through the status guard, reservations and
+  flash-sale quota committed, voucher settled, `order.paid` emitted once. Voucher settlement (the
+  `voucher_usages` row and the `used_count` increment) runs inside the same transaction (vouchers
+  are last in the lock order), so a failed or rolled-back settlement leaves no voucher usage
+  behind; a voucher failure answers `500 SETTLEMENT_ERROR` and the provider retries.
+- `PAID` for an order that is no longer `PENDING_PAYMENT` (`EXPIRED`, `CANCELLED`, or a second
+  payment for a `PAID` order): late-payment path (payment.md 6.5). The payment is stored as `PAID`
+  because the money arrived, the order is left as it is (no stock or voucher settlement, no
+  `order.paid`), the ops-only `payment.late` event is emitted (no email in its payload) and the
+  response is still `204`. `GET /payments/{orderId}/status` then reports `REFUND_PENDING`; admins
+  list these payments with `GET /api/v1/admin/payments/refund-needed` ([admin 6.35](admin.md)) and,
+  after refunding at the provider, record it with `POST /api/v1/admin/payments/{id}/mark-refunded`
+  ([admin 6.36](admin.md)). Each late payment increments
+  `toko_payment_refund_needed_total{provider,reason="order_not_payable"}` (alert
+  `PaymentRefundNeeded`) and `toko_payment_late_total{provider}`.
+- Refund notifications (`REFUNDED`, `PARTIALLY_REFUNDED`), and any notification for a payment that
+  is already (partially) refunded, are recorded as `payment_events` only: the payment, order and
+  voucher are not touched and nothing is emitted. `REFUNDED` is therefore terminal; it is written
+  only by the admin refund flows (including mark-refunded).
+- `EXPIRED` for a pending order: order `EXPIRED`, stock released, `payment.expired` +
+  `order.canceled`. `FAILED`: order `CANCELLED`, stock released, `payment.failed` + `order.canceled`.
+  Stock is released only when this callback terminated the order.
 
-**`REFUNDED` is terminal; provider refund notifications are acknowledged and ignored.** Once a payment is `REFUNDED` (set by `POST /api/v1/admin/payments/{id}/mark-refunded`, see [admin 6.21](admin.md)), any later delivery for it (a re-sent `settlement`, a `pending`, an `expire`) is answered `204 No Content` and writes nothing: no status change, no settlement, no `payment.refund_needed`, no voucher usage. A provider refund notification (Midtrans `refund`, or a `REFUNDED` status) is likewise answered `204` and ignored whatever the payment's state, so the admin action stays the single writer of `REFUNDED` on this path. Every refund-needed payment also increments the Prometheus counter `toko_payment_refund_needed_total{provider,reason}` (alert `PaymentRefundNeeded`).
+**`order.canceled` emitters.** Payloads carry `orderId`, `tenantId`, `status`, plus `userId` and
+`email` when the order has a customer. Events are emitted only after the change commits.
 
-**`order.canceled` event topics.** Every `order.canceled` domain event carries the same payload keys: `orderId`, `paymentId`, `status`, plus `userId` and `email` when the order has a customer; the expiry and admin paths add `reason` and/or `source`. Events are emitted only after the cancelling transaction commits, and an order is reported only when its `PENDING_PAYMENT -> CANCELLED` transition actually happened.
-
-| Emitter | `status` | `paymentId` | `reason` | `source` |
-|---------|----------|-------------|----------|----------|
-| Payment webhook (`FAILED` / `EXPIRED` notification cancels a pending order) | payment status (`FAILED` / `EXPIRED`) | the payment | (absent) | (absent) |
-| `POST /payments/intent` payable guard (reservation expired, `409 RESERVATION_EXPIRED`) | `EXPIRED` | `""` | `reservation_expired` | `intent_guard` |
-| Expired-reservation sweep (inside `POST /checkout`, and the worker's periodic sweep; see [checkout](checkout.md)) | `EXPIRED` | `""` | `reservation_expired` | `reservation_sweep` |
-| Admin `PATCH /admin/orders/{id}/status` to `CANCELLED` | `CANCELLED` | `""` | (absent) | `admin` |
+| Emitter | `status` | Extra keys |
+|---------|----------|------------|
+| Payment webhook (`FAILED` / `EXPIRED` notification for a pending order) | payment status (`FAILED` / `EXPIRED`) | `paymentId` |
+| Checkout-expiry job (payment deadline + grace passed; see [checkout](checkout.md)) | `EXPIRED` | `paymentId?`, `orderNumber?`, `reason: "payment_deadline"`, `source: "worker"` |
+| Admin `PATCH /admin/orders/{id}/status` to `CANCELLED` | `CANCELLED` | `source: "admin"` |
+- Replay protection: the key `wh:<provider>:sha256(body)` is kept only when the request succeeded
+  (2xx). After a failed request (4xx/5xx other than `409 REPLAY`) the provider's retry with the same
+  body is processed again.
 
 **Common Error Response:**
 
@@ -61,7 +92,18 @@ On success the backend updates the payment status and settles the order inside o
 }
 ```
 
-Common error codes: `PAYMENT_NOT_CONFIGURED`, `PROVIDER_NOT_SUPPORTED`, `INVALID_BODY`, `WEBHOOK_INVALID`, `INVALID_SIGNATURE`, `REPLAY`, `INVALID_ORDER_ID`, `AMOUNT_MISMATCH`, `PAYMENT_NOT_FOUND`, `PAYMENT_UPDATE_ERROR`, `TX_ERROR`, `TX_COMMIT_ERROR`, `SETTLEMENT_FAILED`, `VOUCHER_SETTLEMENT_FAILED` (plus other settlement errors with a `*_ERROR` / `*_FAILED` code).
+Common error codes: `PAYMENT_NOT_CONFIGURED`, `PROVIDER_NOT_SUPPORTED`, `INVALID_BODY`, `WEBHOOK_INVALID`, `INVALID_SIGNATURE`, `REPLAY`, `REPLAY_STORE_ERROR`, `INVALID_ORDER_ID`, `ORDER_NOT_FOUND`, `PAYMENT_NOT_FOUND`, `AMOUNT_MISMATCH`, `SETTLEMENT_ERROR`.
+
+### Outbound webhooks (domain events)
+
+Domain events are delivered only to the active webhook endpoints of the **event's tenant** (the
+order's tenant). Endpoints belong to the tenant they were created in (`POST /api/v1/admin/webhooks`
+stores the request's tenant), and the admin API only lists, updates or deletes the request tenant's
+endpoints. Events emitted without a tenant are not delivered (logged as a warning). Topics:
+`order.created`, `order.paid`, `order.canceled`, `payment.failed`, `payment.expired`,
+`payment.late` (ops only, see payment.md 6.5), `payment.proof_unreviewed` (ops only, see
+payment.md 6.4), `shipment.shipped`, `shipment.out_for_delivery`,
+`shipment.delivered`. Events are emitted only on real state changes.
 
 ---
 
@@ -133,3 +175,18 @@ On success the backend appends a shipment event and updates the shipment status.
 ```
 
 Common error codes: `UNAUTHORIZED` (401, missing or wrong `X-Webhook-Secret`), `BAD_REQUEST`, `REPLAY`, `NOT_FOUND`, `INVALID_STATE`, `INTERNAL`.
+
+---
+
+## Shipment tracking poller (worker)
+
+Besides courier webhooks, the worker's `shipment_tracking` job polls the carrier (RajaOngkir
+waybill) for shipments in `SHIPPED` / `OUT_FOR_DELIVERY`. It applies only forward changes
+(`SHIPPED` → `OUT_FOR_DELIVERY` → `DELIVERED`) through the same service path as this webhook, so
+shipment events, order status, customer email and `shipment.*` events behave identically. Polled
+events have `occurredAt` = carrier time (WIB converted to UTC), `description`/`location` from the
+carrier and `rawPayload` `{source: "tracking_poll", status, description, location, occurredAt}`.
+`DELIVERED` is taken only from the carrier's delivered flag / delivery status, never from manifest
+text. Events older than `SHIPMENT_TRACK_SILENT_AFTER_HOURS` (default 48 h) are recorded without
+customer notifications or domain events.
+

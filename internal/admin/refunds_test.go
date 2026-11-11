@@ -81,16 +81,16 @@ func (r *txRecorder) run(_ context.Context, fn func(q refundTxQueries) error) er
 	return nil
 }
 
-func pgID(t *testing.T) (pgtype.UUID, string) {
+func refundPgID(t *testing.T) (pgtype.UUID, string) {
 	t.Helper()
 	u := uuid.New()
 	return pgtype.UUID{Bytes: u, Valid: true}, u.String()
 }
 
 func TestListRefundNeededMapsRowsAndPaginates(t *testing.T) {
-	tenantPG, tenantStr := pgID(t)
-	payID, payStr := pgID(t)
-	orderID, orderStr := pgID(t)
+	tenantPG, tenantStr := refundPgID(t)
+	payID, payStr := refundPgID(t)
+	orderID, orderStr := refundPgID(t)
 	paidAt := time.Date(2026, 10, 1, 8, 30, 0, 0, time.UTC)
 	q := &refundQuerier{total: 3, rows: []dbgen.AdminListRefundNeededPaymentsRow{{
 		ID:          payID,
@@ -157,9 +157,9 @@ func markRefundedRequest(h *OrdersHandler, tenantStr, paymentID string) *httptes
 }
 
 func TestMarkRefundedUpdatesAndRecordsEventInOneTx(t *testing.T) {
-	tenantPG, tenantStr := pgID(t)
-	payID, payStr := pgID(t)
-	orderID, orderStr := pgID(t)
+	tenantPG, tenantStr := refundPgID(t)
+	payID, payStr := refundPgID(t)
+	orderID, orderStr := refundPgID(t)
 	stub := &refundTxStub{row: dbgen.AdminMarkPaymentRefundedRow{
 		ID: payID, OrderID: orderID, Status: dbgen.PaymentStatusREFUNDED, Amount: pgtype.Int8{Int64: 150000, Valid: true},
 	}}
@@ -196,8 +196,8 @@ func TestMarkRefundedUpdatesAndRecordsEventInOneTx(t *testing.T) {
 }
 
 func TestMarkRefundedNotInSetIs409AndRollsBack(t *testing.T) {
-	_, tenantStr := pgID(t)
-	_, payStr := pgID(t)
+	_, tenantStr := refundPgID(t)
+	_, payStr := refundPgID(t)
 	stub := &refundTxStub{markErr: pgx.ErrNoRows}
 	txr := &txRecorder{stub: stub}
 	h := &OrdersHandler{runRefundTx: txr.run}
@@ -221,8 +221,8 @@ func TestMarkRefundedNotInSetIs409AndRollsBack(t *testing.T) {
 }
 
 func TestMarkRefundedEventFailureRollsBack(t *testing.T) {
-	_, tenantStr := pgID(t)
-	payID, payStr := pgID(t)
+	_, tenantStr := refundPgID(t)
+	payID, payStr := refundPgID(t)
 	stub := &refundTxStub{row: dbgen.AdminMarkPaymentRefundedRow{ID: payID}, eventErr: errors.New("insert failed")}
 	txr := &txRecorder{stub: stub}
 	h := &OrdersHandler{runRefundTx: txr.run}
@@ -237,7 +237,7 @@ func TestMarkRefundedEventFailureRollsBack(t *testing.T) {
 }
 
 func TestMarkRefundedBadIDAndUnconfigured(t *testing.T) {
-	_, tenantStr := pgID(t)
+	_, tenantStr := refundPgID(t)
 	txr := &txRecorder{stub: &refundTxStub{}}
 	if rec := markRefundedRequest(&OrdersHandler{runRefundTx: txr.run}, tenantStr, "not-a-uuid"); rec.Code != http.StatusBadRequest {
 		t.Fatalf("bad id status = %d", rec.Code)
@@ -251,9 +251,9 @@ func TestMarkRefundedBadIDAndUnconfigured(t *testing.T) {
 }
 
 func TestMarkRefundedAuditMetadata(t *testing.T) {
-	_, tenantStr := pgID(t)
-	payID, payStr := pgID(t)
-	orderID, orderStr := pgID(t)
+	_, tenantStr := refundPgID(t)
+	payID, payStr := refundPgID(t)
+	orderID, orderStr := refundPgID(t)
 	stub := &refundTxStub{row: dbgen.AdminMarkPaymentRefundedRow{
 		ID: payID, OrderID: orderID, Status: dbgen.PaymentStatusREFUNDED, Amount: pgtype.Int8{Int64: 99000, Valid: true},
 	}}

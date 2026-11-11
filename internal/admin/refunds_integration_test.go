@@ -14,6 +14,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/noah-isme/backend-toko/internal/audit"
@@ -41,9 +42,15 @@ func (p paidProvider) VerifyWebhook(*http.Request, []byte) (payment.WebhookVerif
 
 type topicCounter struct{ topics []string }
 
-func (c *topicCounter) InsertDomainEvent(_ context.Context, arg dbgen.InsertDomainEventParams) (dbgen.InsertDomainEventRow, error) {
+func (c *topicCounter) InsertDomainEvent(_ context.Context, arg dbgen.InsertDomainEventParams) (dbgen.DomainEvent, error) {
 	c.topics = append(c.topics, arg.Topic)
-	return dbgen.InsertDomainEventRow{Topic: arg.Topic, AggregateID: arg.AggregateID, Payload: arg.Payload}, nil
+	return dbgen.DomainEvent{ID: arg.AggregateID, Topic: arg.Topic, AggregateID: arg.AggregateID, Payload: arg.Payload}, nil
+}
+
+func (*topicCounter) MarkDomainEventDispatched(context.Context, pgtype.UUID) error { return nil }
+
+func (*topicCounter) RecordDomainEventDispatchFailure(context.Context, dbgen.RecordDomainEventDispatchFailureParams) error {
+	return nil
 }
 
 // TestRefundNeededIntegration drives the admin refund-needed list and the
@@ -245,10 +252,8 @@ func TestRefundNeededIntegration(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT status::text FROM orders WHERE id = $1`, wantOrder).Scan(&orderStatus); err != nil || orderStatus != "CANCELLED" {
 		t.Fatalf("order after replay = %s (%v), want CANCELLED", orderStatus, err)
 	}
-	for _, topic := range counter.topics {
-		if topic == events.TopicPaymentRefundNeeded {
-			t.Fatalf("replay emitted payment.refund_needed (events %v)", counter.topics)
-		}
+	if len(counter.topics) != 0 {
+		t.Fatalf("replay emitted events %v, want none (no payment.late, no order.paid)", counter.topics)
 	}
 	var usagesAfter int
 	_ = pool.QueryRow(ctx, `SELECT COUNT(*) FROM voucher_usages WHERE order_id = $1`, wantOrder).Scan(&usagesAfter)
@@ -257,7 +262,9 @@ func TestRefundNeededIntegration(t *testing.T) {
 	}
 	var refundedEvents int
 	_ = pool.QueryRow(ctx, `SELECT COUNT(*) FROM payment_events WHERE payment_id = $1`, wantPay[0]).Scan(&refundedEvents)
-	if refundedEvents != 1 {
-		t.Fatalf("payment_events after replay = %d, want 1 (the replay writes nothing)", refundedEvents)
+	// The webhook records a notification for a refunded payment as a payment
+	// event only (mark-refunded wrote the first one); the payment is untouched.
+	if refundedEvents != 2 {
+		t.Fatalf("payment_events after replay = %d, want 2 (mark-refunded + the replay recorded as an event only)", refundedEvents)
 	}
 }

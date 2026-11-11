@@ -10,13 +10,14 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/rs/zerolog"
 
 	dbgen "github.com/noah-isme/backend-toko/internal/db/gen"
 )
 
 // Querier captures the database methods required by the voucher service.
 type Querier interface {
-	GetVoucherByCodeForUpdate(ctx context.Context, code string) (dbgen.Voucher, error)
+	GetVoucherByCodeForUpdate(ctx context.Context, arg dbgen.GetVoucherByCodeForUpdateParams) (dbgen.Voucher, error)
 	CountVoucherUsageByUser(ctx context.Context, arg dbgen.CountVoucherUsageByUserParams) (int64, error)
 	GetVoucherUsageByOrder(ctx context.Context, arg dbgen.GetVoucherUsageByOrderParams) (dbgen.VoucherUsage, error)
 	InsertVoucherUsage(ctx context.Context, arg dbgen.InsertVoucherUsageParams) error
@@ -37,8 +38,9 @@ type Service struct {
 	DefaultPerUserLimit int
 }
 
-// Preview performs a dry-run evaluation for the given cart context.
-func (s *Service) Preview(ctx context.Context, code string, userID *string, cartTotal int64, items []Item) (PreviewResult, error) {
+// Preview performs a dry-run evaluation for the given cart context. Voucher
+// codes are unique per tenant, so the code is resolved within tenantID only.
+func (s *Service) Preview(ctx context.Context, tenantID pgtype.UUID, code string, userID *string, cartTotal int64, items []Item) (PreviewResult, error) {
 	if s == nil || s.Q == nil {
 		return PreviewResult{}, errors.New("voucher service not configured")
 	}
@@ -46,7 +48,10 @@ func (s *Service) Preview(ctx context.Context, code string, userID *string, cart
 	if trimmed == "" {
 		return PreviewResult{}, fmt.Errorf("code is required: %w", ErrNotEligible)
 	}
-	voucher, err := s.Q.GetVoucherByCodeForUpdate(ctx, trimmed)
+	if !tenantID.Valid {
+		return PreviewResult{}, ErrNotEligible
+	}
+	voucher, err := s.Q.GetVoucherByCodeForUpdate(ctx, dbgen.GetVoucherByCodeForUpdateParams{TenantID: tenantID, Code: trimmed})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return PreviewResult{}, ErrNotEligible
@@ -89,9 +94,10 @@ func (s *Service) Preview(ctx context.Context, code string, userID *string, cart
 
 // SettleQueries is the slice of the generated queries SettleTx needs. Callers
 // pass queries bound to their own transaction so the usage row and the
-// used_count increment commit or roll back with it.
+// used_count increment commit or roll back with it. *dbgen.Queries and the
+// service's Querier satisfy it.
 type SettleQueries interface {
-	GetVoucherByCodeForUpdate(ctx context.Context, code string) (dbgen.Voucher, error)
+	GetVoucherByCodeForUpdate(ctx context.Context, arg dbgen.GetVoucherByCodeForUpdateParams) (dbgen.Voucher, error)
 	GetVoucherUsageByOrder(ctx context.Context, arg dbgen.GetVoucherUsageByOrderParams) (dbgen.VoucherUsage, error)
 	InsertVoucherUsage(ctx context.Context, arg dbgen.InsertVoucherUsageParams) error
 	IncreaseVoucherUsedCount(ctx context.Context, id pgtype.UUID) error
@@ -99,23 +105,41 @@ type SettleQueries interface {
 
 var _ SettleQueries = (*dbgen.Queries)(nil)
 
+// Settle records voucher usage at order payment time on the service's own
+// queries (no caller transaction). See SettleTx.
+func (s *Service) Settle(ctx context.Context, tenantID pgtype.UUID, code string, orderID pgtype.UUID, userID pgtype.UUID, amount int64) error {
+	if s == nil || s.Q == nil {
+		return errors.New("voucher service not configured")
+	}
+	return s.SettleTx(ctx, s.Q, tenantID, code, orderID, userID, amount)
+}
+
 // SettleTx records voucher usage at order payment time on q (the caller's
 // transaction), idempotently per (voucher, order). Every query error,
 // including the used_count increment's, is returned so the caller can roll
 // the whole settlement back.
 //
-// GetVoucherByCodeForUpdate is untenanted by design today (voucher codes are
-// globally unique); that behaviour is unchanged here.
-func (s *Service) SettleTx(ctx context.Context, q SettleQueries, code string, orderID pgtype.UUID, userID pgtype.UUID, amount int64) error {
+// tenantID is the order's tenant and the code is resolved within it only
+// (codes are unique per tenant), so another tenant's voucher with the same code
+// is never settled against the order.
+func (s *Service) SettleTx(ctx context.Context, q SettleQueries, tenantID pgtype.UUID, code string, orderID pgtype.UUID, userID pgtype.UUID, amount int64) error {
 	if s == nil || q == nil {
 		return errors.New("voucher service not configured")
 	}
 	if strings.TrimSpace(code) == "" || !orderID.Valid || amount < 0 {
 		return nil
 	}
-	voucher, err := q.GetVoucherByCodeForUpdate(ctx, code)
+	if !tenantID.Valid {
+		zerolog.Ctx(ctx).Warn().
+			Str("order_id", uuidText(orderID)).
+			Msg("voucher settlement skipped: order has no tenant")
+		return nil
+	}
+	voucher, err := q.GetVoucherByCodeForUpdate(ctx, dbgen.GetVoucherByCodeForUpdateParams{TenantID: tenantID, Code: code})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
+			// Unknown in the order's tenant (deleted, or a code that only
+			// exists in another tenant): checkout gave no discount for it.
 			return nil
 		}
 		return fmt.Errorf("lock voucher: %w", err)
@@ -213,4 +237,11 @@ func parseUUID(value string) (pgtype.UUID, error) {
 		return pgtype.UUID{}, err
 	}
 	return pgtype.UUID{Bytes: parsed, Valid: true}, nil
+}
+
+func uuidText(id pgtype.UUID) string {
+	if !id.Valid {
+		return ""
+	}
+	return uuid.UUID(id.Bytes).String()
 }

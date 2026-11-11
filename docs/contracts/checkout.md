@@ -1,6 +1,6 @@
 # Checkout Endpoints
 
-> **Last Updated:** 2026-08-07
+> **Last Updated:** 2026-10-25
 
 ## 4.1 Create Order (Checkout)
 
@@ -83,20 +83,25 @@ Requests with a `paymentMethod` not in this list are rejected with `400 BAD_REQU
 
 On successful checkout, the backend automatically creates a payment intent via the configured provider (Midtrans or Xendit):
 - `paymentUrl` — the provider's redirect URL for the customer to complete payment
-- `paymentExpiry` — when the intent expires (default 15 minutes)
+- `paymentExpiry` — when the intent expires (default 15 minutes; for Midtrans this is also the provider-side deadline for every method, including VA and bank transfer)
 
-If no payment provider is configured or intent creation fails, the order is still created with status `pending_payment`. In this case `paymentUrl` is an empty string and `paymentExpiry` is `null`. The provider error is logged server-side (`checkout: payment intent not created`) and the response is still `201 Created`; the stock reservation is kept. The customer can retry payment via `POST /api/v1/payments/intent` while the reservation is live. Once the reservation has expired (default 15 minutes, `PAYMENT_INTENT_EXPIRES_MIN`), that call returns `409 RESERVATION_EXPIRED`, releases the stock and cancels the order, so the customer must order again.
+If no payment provider is configured or intent creation fails, the order is still created with status `pending_payment`. In this case `paymentUrl` is an empty string and `paymentExpiry` is `null`. The provider error is logged server-side (`checkout: payment intent not created`) and the response is still `201 Created`; the stock reservation is kept (released by the checkout-expiry job if the order is never paid). The customer can retry payment via `POST /api/v1/payments/intent` while the reservation is live. Once the reservation has expired (default 15 minutes, `PAYMENT_INTENT_EXPIRES_MIN`), that call returns `409 RESERVATION_EXPIRED`, releases the stock and cancels the order, so the customer must order again.
 
-### Expired reservations and `order.canceled`
+### Expired orders and `order.canceled`
 
-Before creating the order, `POST /api/v1/checkout` sweeps the tenant's lapsed stock reservations: their stock and flash-sale quota are returned, pending payments of the affected orders are expired, and orders still `pending_payment` (with no `PAID` payment) are cancelled. After the checkout transaction commits, the backend emits one `order.canceled` event per order the sweep actually cancelled, asynchronously (the response does not wait for it), with payload `orderId`, `paymentId: ""`, `status: "EXPIRED"`, `reason: "reservation_expired"`, `source: "reservation_sweep"`, and `userId`/`email` when known. The worker runs the same sweep periodically for every active tenant (`RESERVATION_SWEEP_INTERVAL_SEC`, default 60 s; see `docs/ops/RESERVATION_SWEEP.md`), so an expired order is cancelled within about one interval even without further checkout traffic; it emits the same event with the same `source`. `POST /api/v1/payments/intent` emits the same event with `source: "intent_guard"` when it cancels an order whose reservation expired. See the event table in [webhooks](webhooks.md). Stock is reserved in `variant_id` order, the same order every release path uses.
+Checkout does not sweep other orders' reservations. An unpaid order keeps its stock reserved until its payment deadline (the latest payment's `expiresAt`, or `createdAt` + `PAYMENT_INTENT_EXPIRES_MIN` when it has no payment) plus a grace period has passed; the worker's checkout-expiry job then moves it to `expired`, expires its pending payments, returns its stock and flash-sale quota, and emits `payment.expired` and `order.canceled` (`reason: "payment_deadline"`, `source: "worker"`; see [webhooks](webhooks.md)). The job runs only when `WORKER_JOBS_ENABLED=true` (see RUNBOOK "Periodic jobs").
 
 ### Order Status Flow
 ```
 pending_payment → paid → packed → shipped → out_for_delivery → delivered
-                   ↓
-                cancelled
+      │   │        ↓
+      │   └──→ cancelled
+      └──────→ expired   (system only: payment deadline + grace passed, or provider expiry)
 ```
+
+`expired` is terminal (label "Kedaluwarsa"); see payment.md 6.4. The order keeps its stock reserved
+until it is paid, cancelled or expired, so `paymentExpiry` + grace (default 10 minutes) is the
+latest point at which the customer can still pay.
 
 Status values are returned in **lowercase** (e.g. `pending_payment`, not `PENDING_PAYMENT`).
 
@@ -109,6 +114,8 @@ Status values are returned in **lowercase** (e.g. `pending_payment`, not `PENDIN
 | 400 | `BAD_REQUEST` | `shippingCost` is negative |
 | 400 | `BAD_REQUEST` | `cartId` or `shippingAddressId` is not a valid UUID |
 | 401 | `UNAUTHORIZED` | Missing or invalid auth token |
+| 409 | `PRODUCT_UNAVAILABLE` | A cart line's product is no longer published (`details: {productId, slug}`) |
+| 409 | `CONFLICT` | Lost a row-lock race (deadlock, lock timeout, serialization failure) with another checkout or an admin catalog write; nothing was committed, retry (`details: {retryable: true}`) |
 | 500 | `INTERNAL` | `shippingAddressId` does not exist or belongs to another user |
 | 500 | `INTERNAL` | Cart is empty or does not belong to the user |
 | 500 | `INTERNAL` | Tenant context missing |

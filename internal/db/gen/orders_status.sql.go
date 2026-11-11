@@ -11,31 +11,6 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const cancelPendingOrderForTenant = `-- name: CancelPendingOrderForTenant :one
-UPDATE orders
-SET status = 'CANCELLED'::order_status,
-    updated_at = now()
-WHERE id = $1
-  AND tenant_id = $2
-  AND status = 'PENDING_PAYMENT'
-RETURNING id
-`
-
-type CancelPendingOrderForTenantParams struct {
-	ID       pgtype.UUID `json:"id"`
-	TenantID pgtype.UUID `json:"tenant_id"`
-}
-
-// Cancels an order only while it is still PENDING_PAYMENT. Used by the expiry
-// paths (CreateIntent guard, checkout sweep), which must never cancel a PAID
-// order. pgx.ErrNoRows means the order is not cancellable: skip it.
-func (q *Queries) CancelPendingOrderForTenant(ctx context.Context, arg CancelPendingOrderForTenantParams) (pgtype.UUID, error) {
-	row := q.db.QueryRow(ctx, cancelPendingOrderForTenant, arg.ID, arg.TenantID)
-	var id pgtype.UUID
-	err := row.Scan(&id)
-	return id, err
-}
-
 const getOrderStatus = `-- name: GetOrderStatus :one
 SELECT status FROM orders WHERE id = $1
 `
@@ -53,7 +28,7 @@ SET status = $1::order_status,
     updated_at = now()
 WHERE id = $2
   AND (
-        (status = 'PENDING_PAYMENT' AND $1::order_status IN ('PAID', 'CANCELLED')) OR
+        (status = 'PENDING_PAYMENT' AND $1::order_status IN ('PAID', 'CANCELLED', 'EXPIRED')) OR
         (status = 'PAID' AND $1::order_status IN ('PACKED', 'CANCELLED')) OR
         (status = 'PACKED' AND $1::order_status = 'SHIPPED') OR
         (status = 'SHIPPED' AND $1::order_status = 'OUT_FOR_DELIVERY') OR
@@ -67,44 +42,10 @@ type UpdateOrderStatusIfAllowedParams struct {
 	ID     pgtype.UUID `json:"id"`
 }
 
-// pgx.ErrNoRows means the transition is not allowed. The ::order_status casts
-// are required: without them Postgres infers the parameter as text from the IN
-// lists and rejects the SET (SQLSTATE 42804).
+// The status guard. The parameter is cast explicitly: without the cast
+// PostgreSQL infers it as text from the IN lists and rejects the SET.
 func (q *Queries) UpdateOrderStatusIfAllowed(ctx context.Context, arg UpdateOrderStatusIfAllowedParams) (pgtype.UUID, error) {
 	row := q.db.QueryRow(ctx, updateOrderStatusIfAllowed, arg.Status, arg.ID)
-	var id pgtype.UUID
-	err := row.Scan(&id)
-	return id, err
-}
-
-const updateOrderStatusIfAllowedForTenant = `-- name: UpdateOrderStatusIfAllowedForTenant :one
-UPDATE orders
-SET status = $1::order_status,
-    updated_at = now()
-WHERE tenant_id = $2
-  AND id = $3
-  AND (
-        (status = 'PENDING_PAYMENT' AND $1::order_status IN ('PAID', 'CANCELLED')) OR
-        (status = 'PAID' AND $1::order_status IN ('PACKED', 'CANCELLED')) OR
-        (status = 'PACKED' AND $1::order_status = 'SHIPPED') OR
-        (status = 'SHIPPED' AND $1::order_status = 'OUT_FOR_DELIVERY') OR
-        (status = 'OUT_FOR_DELIVERY' AND $1::order_status = 'DELIVERED')
-      )
-RETURNING id
-`
-
-type UpdateOrderStatusIfAllowedForTenantParams struct {
-	Status   OrderStatus `json:"status"`
-	TenantID pgtype.UUID `json:"tenant_id"`
-	ID       pgtype.UUID `json:"id"`
-}
-
-// Tenant-scoped variant of UpdateOrderStatusIfAllowed (same transition
-// predicate). pgx.ErrNoRows means the transition is not allowed. The explicit
-// ::order_status casts are required: without them Postgres infers the
-// parameter as text from the IN lists and rejects the SET (SQLSTATE 42804).
-func (q *Queries) UpdateOrderStatusIfAllowedForTenant(ctx context.Context, arg UpdateOrderStatusIfAllowedForTenantParams) (pgtype.UUID, error) {
-	row := q.db.QueryRow(ctx, updateOrderStatusIfAllowedForTenant, arg.Status, arg.TenantID, arg.ID)
 	var id pgtype.UUID
 	err := row.Scan(&id)
 	return id, err

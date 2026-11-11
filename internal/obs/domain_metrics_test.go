@@ -85,8 +85,8 @@ func TestPaymentRefundNeededPreInitialised(t *testing.T) {
 			found = len(f.GetMetric())
 		}
 	}
-	if found != 6 {
-		t.Fatalf("gathered %d toko_payment_refund_needed_total series, want 6", found)
+	if want := len(RefundNeededProviders) * len(RefundNeededReasons); found != want {
+		t.Fatalf("gathered %d toko_payment_refund_needed_total series, want %d", found, want)
 	}
 
 	before := testutil.ToFloat64(PaymentRefundNeededTotal.WithLabelValues("stub", "order_not_payable"))

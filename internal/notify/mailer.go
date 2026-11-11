@@ -9,13 +9,11 @@ import (
 	"github.com/noah-isme/backend-toko/internal/config"
 )
 
-// BuildMailer returns the transactional email sender. Without SMTP_HOST it
-// falls back to a no-op and says so loudly: password reset and email
-// verification both mint tokens that are useless if nothing delivers them, and
-// that failure is otherwise completely silent. The API and the worker both
-// use it, so a worker-side event (e.g. a swept cancellation) mails the
-// customer exactly like an API-side one.
-func BuildMailer(cfg *config.Config, logger zerolog.Logger) common.EmailSender {
+// NewMailer returns the transactional email sender shared by cmd/api and
+// cmd/worker. Without SMTP_HOST it falls back to a no-op and says so loudly:
+// password reset and email verification both mint tokens that are useless if
+// nothing delivers them, and that failure is otherwise completely silent.
+func NewMailer(cfg *config.Config, logger zerolog.Logger) common.EmailSender {
 	if strings.TrimSpace(cfg.SMTPHost) == "" {
 		logger.Warn().
 			Msg("SMTP_HOST not set: transactional email is disabled, password reset and email verification links will not be delivered")

@@ -1,311 +1,494 @@
-//go:build integration
-
-package payment
+package payment_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	miniredis "github.com/alicebob/miniredis/v2"
 	"github.com/go-chi/chi/v5"
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/rs/zerolog"
+	redis "github.com/redis/go-redis/v9"
+	"github.com/stretchr/testify/require"
 
+	"github.com/noah-isme/backend-toko/internal/common"
 	dbgen "github.com/noah-isme/backend-toko/internal/db/gen"
 	"github.com/noah-isme/backend-toko/internal/events"
+	"github.com/noah-isme/backend-toko/internal/notify"
+	"github.com/noah-isme/backend-toko/internal/payment"
+	"github.com/noah-isme/backend-toko/internal/reservation"
+	"github.com/noah-isme/backend-toko/internal/tenant"
+	fx "github.com/noah-isme/backend-toko/internal/testutil/pgfixture"
 	"github.com/noah-isme/backend-toko/internal/voucher"
 )
 
-// staleOrderStore wraps the real store so that the in-transaction order read
-// reports PENDING_PAYMENT although the row is already CANCELLED, simulating an
-// admin cancel that lands between the read and the conditional transition.
-type staleOrderStore struct{ pgWebhookStore }
+// Run with: TEST_DATABASE_URL=<migrated db> go test ./internal/payment/ -run Integration
 
-func (s staleOrderStore) Begin(ctx context.Context) (webhookTx, error) {
-	tx, err := s.pgWebhookStore.Begin(ctx)
-	if err != nil {
-		return nil, err
+// stubProvider accepts any body of the form {"order_id","status","amount","n"}.
+type stubProvider struct{}
+
+func (stubProvider) CreateIntent(context.Context, payment.IntentRequest) (payment.IntentResponse, error) {
+	return payment.IntentResponse{}, errors.New("not used")
+}
+
+func (stubProvider) VerifyWebhook(_ *http.Request, body []byte) (payment.WebhookVerifyResult, error) {
+	var in struct {
+		OrderID string `json:"order_id"`
+		Status  string `json:"status"`
+		Amount  int64  `json:"amount"`
 	}
-	return staleOrderTx{tx}, nil
-}
-
-type staleOrderTx struct{ webhookTx }
-
-func (t staleOrderTx) Queries() webhookQueries {
-	return staleOrderQueries{webhookQueries: t.webhookTx.Queries(), staleUsed: new(bool)}
-}
-
-type staleOrderQueries struct {
-	webhookQueries
-	staleUsed *bool // only the first in-transaction read is stale
-}
-
-func (q staleOrderQueries) GetOrderByID(ctx context.Context, id pgtype.UUID) (dbgen.Order, error) {
-	o, err := q.webhookQueries.GetOrderByID(ctx, id)
-	if !*q.staleUsed {
-		*q.staleUsed = true
-		o.Status = dbgen.OrderStatusPENDINGPAYMENT
+	if err := json.Unmarshal(body, &in); err != nil {
+		return payment.WebhookVerifyResult{}, err
 	}
-	return o, err
+	return payment.WebhookVerifyResult{Valid: true, OrderID: in.OrderID, Status: in.Status, Amount: in.Amount, ProviderPayload: body}, nil
 }
 
-func (q staleOrderQueries) InSavepoint(ctx context.Context, fn func(q webhookQueries) error) error {
-	return q.webhookQueries.InSavepoint(ctx, func(inner webhookQueries) error {
-		return fn(staleOrderQueries{webhookQueries: inner, staleUsed: q.staleUsed})
-	})
+// recordingMailer records the email-delivery tasks the EmailNotifier queues;
+// a queued task is what becomes a customer email in cmd/worker.
+type recordingMailer struct {
+	mu   sync.Mutex
+	sent []string
 }
 
-// TestWebhookSettlementIntegration drives Webhook.Handle against a real
-// Postgres for an order of a fresh (non-default) tenant, without any tenant
-// header: a live reservation settles the order to PAID; a cancelled order is
-// not resurrected; and a transition refused after the reservation commits
-// rolls those commits back through the savepoint while the payment stays PAID.
-//
-// Run: DATABASE_URL=... go test -tags integration ./internal/payment -run TestWebhookSettlementIntegration
-func TestWebhookSettlementIntegration(t *testing.T) {
-	dsn := os.Getenv("DATABASE_URL")
-	if dsn == "" {
-		t.Skip("DATABASE_URL not set")
-	}
-	ctx := context.Background()
-	pool, err := pgxpool.New(ctx, dsn)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
+func (m *recordingMailer) EnqueueEmail(_ context.Context, task notify.EmailTask, _ string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sent = append(m.sent, task.Topic)
+	return nil
+}
+
+func (m *recordingMailer) count() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.sent)
+}
+
+type webhookEnv struct {
+	d       *fx.DB
+	h       payment.Webhook
+	router  http.Handler
+	redis   *miniredis.Miniredis
+	mailer  *recordingMailer
+	appName string
+	tenant  pgtype.UUID
+	user    pgtype.UUID
+	email   string
+	product pgtype.UUID
+	variant pgtype.UUID
+}
+
+func newWebhookEnv(t *testing.T) *webhookEnv {
+	d := fx.Open(t)
+	e := &webhookEnv{d: d, mailer: &recordingMailer{}, appName: "toko-webhook-test-" + fx.RandSuffix()}
+	cfg, err := pgxpool.ParseConfig(d.URL)
+	require.NoError(t, err)
+	cfg.ConnConfig.RuntimeParams["application_name"] = e.appName
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	require.NoError(t, err)
 	t.Cleanup(pool.Close)
 
-	suffix := uuid.NewString()[:8]
-	tenantID, productID, variantID := uuid.New(), uuid.New(), uuid.New()
+	mr, err := miniredis.Run()
+	require.NoError(t, err)
+	t.Cleanup(mr.Close)
+	e.redis = mr
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+
+	bus := &events.Bus{
+		Store: d.Q,
+		// The real EmailNotifier with the production toggle map: proves
+		// payment.late never reaches the customer.
+		Notifiers: []events.Notifier{notify.EmailNotifier{Queue: e.mailer, Enabled: true, TopicToggles: map[string]bool{}}},
+	}
+	e.h = payment.Webhook{
+		Q:         dbgen.New(pool),
+		Pool:      pool,
+		Providers: map[string]payment.Provider{"stub": stubProvider{}},
+		Replay:    client,
+		ReplayTTL: time.Minute,
+		Events:    bus,
+	}
+	r := chi.NewRouter()
+	r.Post("/webhooks/payment/{provider}", e.h.Handle)
+	r.With(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			ctx := req.Context()
+			if id := req.Header.Get("X-Tenant-ID"); id != "" {
+				ctx = tenant.WithTenant(ctx, id)
+			}
+			if id := req.Header.Get("X-User-ID"); id != "" {
+				ctx = common.WithUserID(ctx, id)
+			}
+			next.ServeHTTP(w, req.WithContext(ctx))
+		})
+	}).Post("/admin/orders/{id}/confirm-payment", e.h.AdminConfirmPayment)
+	e.router = r
+
+	e.tenant = d.Tenant()
+	e.user, e.email = d.User()
+	e.product, e.variant = d.Variant(e.tenant, 10)
+	return e
+}
+
+func (e *webhookEnv) order(status dbgen.OrderStatus, paymentStatus dbgen.PaymentStatus, resStatus dbgen.InventoryReservationStatus) fx.Order {
+	return e.d.Order(fx.OrderOpts{
+		TenantID:          e.tenant,
+		UserID:            e.user,
+		Status:            status,
+		PaymentExpiresAt:  time.Now().Add(-time.Hour),
+		PaymentStatus:     paymentStatus,
+		ReservationStatus: resStatus,
+		Lines:             []fx.Line{{ProductID: e.product, VariantID: e.variant, Qty: 2, FlashSale: true}},
+	})
+}
+
+func (e *webhookEnv) post(t *testing.T, orderID pgtype.UUID, status string, n int) int {
+	t.Helper()
+	body, _ := json.Marshal(map[string]any{"order_id": fx.UUIDString(orderID), "status": status, "amount": 10000, "n": n})
+	rec := httptest.NewRecorder()
+	e.router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/webhooks/payment/stub", bytes.NewReader(body)))
+	return rec.Code
+}
+
+func (e *webhookEnv) paymentEvents(paymentID pgtype.UUID, status string) int {
+	return e.d.Int(`SELECT count(*) FROM payment_events WHERE payment_id = $1 AND status = $2`, paymentID, status)
+}
+
+func TestWebhookIntegration_PaidPendingOrderStillSettles(t *testing.T) {
+	e := newWebhookEnv(t)
+	o := e.order(dbgen.OrderStatusPENDINGPAYMENT, dbgen.PaymentStatusPENDING, dbgen.InventoryReservationStatusRESERVED)
+	require.Equal(t, http.StatusNoContent, e.post(t, o.ID, "PAID", 1))
+	require.Equal(t, "PAID", e.d.OrderStatus(o.ID))
+	require.Equal(t, "PAID", e.d.PaymentStatus(o.PaymentID))
+	require.Equal(t, "COMMITTED", e.d.ReservationStatus(o.ReservationIDs[0]))
+	require.Equal(t, "COMMITTED", e.d.Str(`SELECT status FROM flash_sale_order_items WHERE order_id = $1`, o.ID))
+	require.Equal(t, 8, e.d.Stock(e.variant))
+	require.Equal(t, 1, e.d.Events(o.ID, events.TopicOrderPaid))
+	require.Equal(t, 1, e.mailer.count())
+
+	// Midtrans sends capture then settlement: the second PAID changes nothing.
+	require.Equal(t, http.StatusNoContent, e.post(t, o.ID, "PAID", 2))
+	require.Equal(t, 1, e.d.Events(o.ID, events.TopicOrderPaid))
+	require.Equal(t, 1, e.paymentEvents(o.PaymentID, "PAID"))
+}
+
+func TestWebhookIntegration_LatePaymentKeepsOrderExpired(t *testing.T) {
+	e := newWebhookEnv(t)
+	o := e.order(dbgen.OrderStatusEXPIRED, dbgen.PaymentStatusPENDING, dbgen.InventoryReservationStatusRELEASED)
+	stock := e.d.Stock(e.variant)
+	require.Equal(t, http.StatusNoContent, e.post(t, o.ID, "PAID", 1))
+	require.Equal(t, "EXPIRED", e.d.OrderStatus(o.ID))
+	require.Equal(t, "PAID", e.d.PaymentStatus(o.PaymentID))
+	require.Equal(t, 1, e.paymentEvents(o.PaymentID, "PAID"))
+	require.Equal(t, 1, e.d.Events(o.ID, events.TopicPaymentLate))
+	require.Zero(t, e.d.Events(o.ID, events.TopicOrderPaid))
+	require.Equal(t, stock, e.d.Stock(e.variant))
+	require.Equal(t, "RELEASED", e.d.ReservationStatus(o.ReservationIDs[0]))
+
+	var payload map[string]any
+	require.NoError(t, json.Unmarshal([]byte(e.d.Str(`SELECT payload::text FROM domain_events WHERE aggregate_id = $1 AND topic = $2`, o.ID, events.TopicPaymentLate)), &payload))
+	require.Equal(t, "EXPIRED", payload["orderStatus"])
+	require.Equal(t, fx.UUIDString(e.tenant), payload["tenantId"])
+	require.NotContains(t, payload, "email")
+	require.Zero(t, e.mailer.count(), "payment.late must not email the customer")
+}
+
+func TestWebhookIntegration_LatePaidTwiceEmitsOnce(t *testing.T) {
+	e := newWebhookEnv(t)
+	o := e.order(dbgen.OrderStatusEXPIRED, dbgen.PaymentStatusEXPIRED, dbgen.InventoryReservationStatusRELEASED)
+	require.Equal(t, http.StatusNoContent, e.post(t, o.ID, "PAID", 1))
+	require.Equal(t, http.StatusNoContent, e.post(t, o.ID, "SETTLED", 2))
+	require.Equal(t, 1, e.d.Events(o.ID, events.TopicPaymentLate))
+	require.Zero(t, e.d.Events(o.ID, events.TopicOrderPaid))
+	require.Equal(t, 1, e.paymentEvents(o.PaymentID, "PAID"))
+}
+
+func TestWebhookIntegration_ProviderExpiredAfterWorkerExpiryEmitsNothing(t *testing.T) {
+	e := newWebhookEnv(t)
+	o := e.order(dbgen.OrderStatusEXPIRED, dbgen.PaymentStatusEXPIRED, dbgen.InventoryReservationStatusRELEASED)
+	require.Equal(t, http.StatusNoContent, e.post(t, o.ID, "EXPIRED", 1))
+	require.Zero(t, e.d.AllEvents(o.ID))
+	require.Zero(t, e.d.Int(`SELECT count(*) FROM payment_events WHERE payment_id = $1`, o.PaymentID))
+}
+
+func TestWebhookIntegration_ProviderExpiredMovesOrderToExpired(t *testing.T) {
+	e := newWebhookEnv(t)
+	o := e.order(dbgen.OrderStatusPENDINGPAYMENT, dbgen.PaymentStatusPENDING, dbgen.InventoryReservationStatusRESERVED)
+	require.Equal(t, 8, e.d.Stock(e.variant))
+	require.Equal(t, http.StatusNoContent, e.post(t, o.ID, "EXPIRED", 1))
+	require.Equal(t, "EXPIRED", e.d.OrderStatus(o.ID))
+	require.Equal(t, "RELEASED", e.d.ReservationStatus(o.ReservationIDs[0]))
+	require.Equal(t, 10, e.d.Stock(e.variant))
+	require.Equal(t, 0, e.d.Int(`SELECT sold_count FROM flash_sale_items WHERE id = $1`, o.FlashItemIDs[0]))
+	require.Equal(t, 1, e.d.Events(o.ID, events.TopicPaymentExpired))
+	require.Equal(t, 1, e.d.Events(o.ID, events.TopicOrderCanceled))
+
+	// A provider FAILED callback afterwards is a no-op.
+	require.Equal(t, http.StatusNoContent, e.post(t, o.ID, "FAILED", 2))
+	require.Equal(t, 2, e.d.AllEvents(o.ID))
+}
+
+func TestWebhookIntegration_ExpiredCallbackDoesNotOverwritePaid(t *testing.T) {
+	e := newWebhookEnv(t)
+	o := e.order(dbgen.OrderStatusPAID, dbgen.PaymentStatusPAID, dbgen.InventoryReservationStatusCOMMITTED)
+	require.Equal(t, http.StatusNoContent, e.post(t, o.ID, "EXPIRED", 1))
+	require.Equal(t, "PAID", e.d.PaymentStatus(o.PaymentID))
+	require.Equal(t, "PAID", e.d.OrderStatus(o.ID))
+	require.Zero(t, e.d.AllEvents(o.ID))
+}
+
+func TestWebhookIntegration_ReplayKeyDeletedOnFailure(t *testing.T) {
+	e := newWebhookEnv(t)
+	// An order without a payment row: 404 PAYMENT_NOT_FOUND after SETNX.
+	bare := e.d.Order(fx.OrderOpts{TenantID: e.tenant, UserID: e.user, Lines: []fx.Line{{ProductID: e.product, VariantID: e.variant, Qty: 1}}})
+	require.Equal(t, http.StatusNotFound, e.post(t, bare.ID, "PAID", 1))
+	require.Empty(t, e.redis.Keys(), "replay key must be dropped after a failed delivery")
+	require.Equal(t, http.StatusNotFound, e.post(t, bare.ID, "PAID", 1), "a retry must be processed, not rejected as a replay")
+
+	o := e.order(dbgen.OrderStatusPENDINGPAYMENT, dbgen.PaymentStatusPENDING, dbgen.InventoryReservationStatusRESERVED)
+	require.Equal(t, http.StatusNoContent, e.post(t, o.ID, "PAID", 7))
+	require.Equal(t, http.StatusConflict, e.post(t, o.ID, "PAID", 7), "an identical successful delivery is a replay")
+}
+
+// The expiry job holds the order row lock; the PAID webhook must wait for it
+// (observed as a lock wait in pg_stat_activity), then take the late-payment
+// path. Neither side may deadlock.
+func TestWebhookIntegration_ConcurrentExpiryAndPaid(t *testing.T) {
+	e := newWebhookEnv(t)
+	d := e.d
+	o := e.order(dbgen.OrderStatusPENDINGPAYMENT, dbgen.PaymentStatusPENDING, dbgen.InventoryReservationStatusRESERVED)
+	ctx := context.Background()
+
+	tx, err := d.Pool.Begin(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
+	qtx := d.Q.WithTx(tx)
+	_, err = qtx.LockPendingOrderForExpiry(ctx, dbgen.LockPendingOrderForExpiryParams{ID: o.ID, TenantID: e.tenant})
+	require.NoError(t, err)
+
+	codeCh := make(chan int, 1)
+	go func() { codeCh <- e.post(t, o.ID, "PAID", 1) }()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if d.Int(`SELECT count(*) FROM pg_stat_activity WHERE application_name = $1 AND wait_event_type = 'Lock'`, e.appName) >= 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("webhook never waited on the order row lock")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	_, err = qtx.UpdateOrderStatusIfAllowed(ctx, dbgen.UpdateOrderStatusIfAllowedParams{ID: o.ID, Status: dbgen.OrderStatusEXPIRED})
+	require.NoError(t, err)
+	_, err = qtx.ExpirePendingPaymentsByOrder(ctx, o.ID)
+	require.NoError(t, err)
+	_, err = reservation.ReleaseOrder(ctx, qtx, o.ID, dbgen.InventoryReservationStatusRELEASED)
+	require.NoError(t, err)
+	require.NoError(t, tx.Commit(ctx))
+
+	select {
+	case code := <-codeCh:
+		require.Equal(t, http.StatusNoContent, code)
+	case <-time.After(10 * time.Second):
+		t.Fatal("webhook did not finish")
+	}
+	require.Equal(t, "EXPIRED", d.OrderStatus(o.ID))
+	require.Equal(t, "PAID", d.PaymentStatus(o.PaymentID))
+	require.Equal(t, 1, d.Events(o.ID, events.TopicPaymentLate))
+	require.Zero(t, d.Events(o.ID, events.TopicOrderPaid))
+	require.Equal(t, 10, d.Stock(e.variant))
+}
+
+func (e *webhookEnv) confirm(t *testing.T, orderID pgtype.UUID, tenantID pgtype.UUID, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/admin/orders/"+fx.UUIDString(orderID)+"/confirm-payment", strings.NewReader(body))
+	req.Header.Set("X-Tenant-ID", fx.UUIDString(tenantID))
+	req.Header.Set("X-User-ID", fx.UUIDString(e.user))
+	rec := httptest.NewRecorder()
+	e.router.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestWebhookIntegration_AdminConfirmPaymentSettlesManualTransfer(t *testing.T) {
+	e := newWebhookEnv(t)
+	o := e.order(dbgen.OrderStatusPENDINGPAYMENT, dbgen.PaymentStatusPENDING, dbgen.InventoryReservationStatusRESERVED)
+	e.d.Proof(o.ID, e.user, time.Now().Add(-time.Hour))
+
+	rec := e.confirm(t, o.ID, e.tenant, `{"note":"BCA transfer verified"}`)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var body struct {
+		Data map[string]string `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	require.Equal(t, "PAID", body.Data["orderStatus"])
+	require.Equal(t, "PAID", body.Data["paymentStatus"])
+	require.Equal(t, fx.UUIDString(o.PaymentID), body.Data["paymentId"])
+
+	require.Equal(t, "PAID", e.d.OrderStatus(o.ID))
+	require.Equal(t, "PAID", e.d.PaymentStatus(o.PaymentID))
+	require.Equal(t, "COMMITTED", e.d.ReservationStatus(o.ReservationIDs[0]))
+	require.Equal(t, "COMMITTED", e.d.Str(`SELECT status FROM flash_sale_order_items WHERE order_id = $1`, o.ID))
+	require.Equal(t, 8, e.d.Stock(e.variant))
+	require.Equal(t, "admin", e.d.Str(`SELECT payload->>'source' FROM payment_events WHERE payment_id = $1 AND status = 'PAID'`, o.PaymentID))
+	require.Equal(t, 1, e.d.Events(o.ID, events.TopicOrderPaid))
+
+	// Confirming again, or confirming a provider PAID afterwards, changes nothing.
+	require.Equal(t, http.StatusConflict, e.confirm(t, o.ID, e.tenant, ``).Code)
+	require.Equal(t, http.StatusNoContent, e.post(t, o.ID, "PAID", 1))
+	require.Equal(t, 1, e.d.Events(o.ID, events.TopicOrderPaid))
+}
+
+func TestWebhookIntegration_AdminConfirmPaymentRejectsExpiredAndForeignOrders(t *testing.T) {
+	e := newWebhookEnv(t)
+	expired := e.order(dbgen.OrderStatusEXPIRED, dbgen.PaymentStatusEXPIRED, dbgen.InventoryReservationStatusRELEASED)
+	rec := e.confirm(t, expired.ID, e.tenant, ``)
+	require.Equal(t, http.StatusConflict, rec.Code)
+	require.Equal(t, "EXPIRED", e.d.OrderStatus(expired.ID))
+
+	pending := e.order(dbgen.OrderStatusPENDINGPAYMENT, dbgen.PaymentStatusPENDING, dbgen.InventoryReservationStatusRESERVED)
+	other := e.d.Tenant()
+	require.Equal(t, http.StatusNotFound, e.confirm(t, pending.ID, other, ``).Code)
+	require.Equal(t, "PENDING_PAYMENT", e.d.OrderStatus(pending.ID))
+
+	require.Equal(t, http.StatusBadRequest, e.confirm(t, pending.ID, e.tenant, `{"note":"`+strings.Repeat("x", 501)+`"}`).Code)
+}
+
+func TestUploadProofRejectsNonPendingOrderIntegration(t *testing.T) {
+	e := newWebhookEnv(t)
+	h := &payment.Handler{Q: e.d.Q, Pool: e.d.Pool}
+	r := chi.NewRouter()
+	r.Post("/payments/{orderId}/proof", func(w http.ResponseWriter, req *http.Request) {
+		h.UploadProof(w, req.WithContext(common.WithUserID(req.Context(), fx.UUIDString(e.user))))
+	})
+	upload := func(orderID pgtype.UUID) int {
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		part, err := mw.CreateFormFile("proof", "proof.png")
+		require.NoError(t, err)
+		_, _ = part.Write([]byte("png"))
+		require.NoError(t, mw.Close())
+		req := httptest.NewRequest(http.MethodPost, "/payments/"+fx.UUIDString(orderID)+"/proof", &buf)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	expired := e.order(dbgen.OrderStatusEXPIRED, dbgen.PaymentStatusEXPIRED, dbgen.InventoryReservationStatusRELEASED)
+	require.Equal(t, http.StatusConflict, upload(expired.ID))
+	pending := e.order(dbgen.OrderStatusPENDINGPAYMENT, dbgen.PaymentStatusPENDING, dbgen.InventoryReservationStatusRESERVED)
+	require.Equal(t, http.StatusCreated, upload(pending.ID))
+	require.Equal(t, 1, e.d.Int(`SELECT count(*) FROM payment_proofs WHERE order_id = $1`, pending.ID))
+}
+
+// expiringProvider simulates the order being expired while the provider call
+// is in flight.
+type expiringProvider struct {
+	d       *fx.DB
+	orderID pgtype.UUID
+}
+
+func (p expiringProvider) CreateIntent(ctx context.Context, req payment.IntentRequest) (payment.IntentResponse, error) {
+	if _, err := p.d.Pool.Exec(ctx, `UPDATE orders SET status = 'EXPIRED' WHERE id = $1`, p.orderID); err != nil {
+		return payment.IntentResponse{}, err
+	}
+	return payment.IntentResponse{Provider: "stub", Token: "tok", RedirectURL: "https://pay.example/tok", ExpiresAt: time.Now().Add(15 * time.Minute).Unix()}, nil
+}
+
+func (expiringProvider) VerifyWebhook(*http.Request, []byte) (payment.WebhookVerifyResult, error) {
+	return payment.WebhookVerifyResult{}, errors.New("not used")
+}
+
+func TestCreateIntentIntegration_RefusesOrderExpiredDuringProviderCall(t *testing.T) {
+	e := newWebhookEnv(t)
+	o := e.order(dbgen.OrderStatusPENDINGPAYMENT, dbgen.PaymentStatusEXPIRED, dbgen.InventoryReservationStatusRESERVED)
+	svc := &payment.Service{Q: e.d.Q, Pool: e.d.Pool, Provider: expiringProvider{d: e.d, orderID: o.ID}, IntentTTL: 15 * time.Minute}
+	// CreateIntent only serves an order of the caller's tenant.
+	ctx := tenant.WithTenant(context.Background(), fx.UUIDString(e.tenant))
+	_, err := svc.CreateIntent(ctx, fx.UUIDString(o.ID), 0, "bank_transfer", "")
+	require.ErrorIs(t, err, payment.ErrOrderNotPayable)
+	require.Equal(t, 1, e.d.Int(`SELECT count(*) FROM payments WHERE order_id = $1`, o.ID), "no live payment may be stored for an expired order")
+
+	_, err = svc.CreateIntent(ctx, fx.UUIDString(o.ID), 0, "bank_transfer", "")
+	require.ErrorIs(t, err, payment.ErrOrderNotPayable)
+}
+
+// failingSettler settles the voucher on the settlement transaction and then
+// fails, standing in for a used_count failure after the usage row was written.
+type failingSettler struct{ inner *voucher.Service }
+
+func (f failingSettler) SettleTx(ctx context.Context, q voucher.SettleQueries, tenantID pgtype.UUID, code string, orderID, userID pgtype.UUID, amount int64) error {
+	if err := f.inner.SettleTx(ctx, q, tenantID, code, orderID, userID, amount); err != nil {
+		return err
+	}
+	return errors.New("voucher settlement failed after writing")
+}
+
+// withVoucher applies a fresh voucher of the env tenant to the order and
+// returns a function that reports its usage rows and used_count.
+func (e *webhookEnv) withVoucher(t *testing.T, orderID pgtype.UUID) func() string {
+	t.Helper()
+	code := "IT-VOUCHER-" + fx.RandSuffix()
+	ctx := context.Background()
+	_, err := e.d.Pool.Exec(ctx, `INSERT INTO vouchers (code, value, tenant_id) VALUES ($1, 500, $2)`, code, e.tenant)
+	require.NoError(t, err)
+	// Registered after the fixture's cleanup, so it runs first: the tenant
+	// cannot be deleted while it owns a voucher.
 	t.Cleanup(func() {
-		for _, stmt := range []string{
-			`DELETE FROM orders WHERE tenant_id = $1`,
-			`DELETE FROM vouchers WHERE tenant_id = $1`,
-			`DELETE FROM products WHERE tenant_id = $1`,
-			`DELETE FROM tenants WHERE id = $1`,
-		} {
-			if _, err := pool.Exec(context.Background(), stmt, tenantID); err != nil {
-				t.Errorf("cleanup %q: %v", stmt, err)
-			}
-		}
+		_, _ = e.d.Pool.Exec(context.Background(), `DELETE FROM voucher_usages WHERE order_id = $1`, orderID)
+		_, _ = e.d.Pool.Exec(context.Background(), `DELETE FROM vouchers WHERE code = $1 AND tenant_id = $2`, code, e.tenant)
 	})
-	for _, s := range []struct {
-		sql  string
-		args []any
-	}{
-		{`INSERT INTO tenants (id, slug, name) VALUES ($1, $2, $3)`, []any{tenantID, "it-webhook-" + suffix, "webhook integration " + suffix}},
-		{`INSERT INTO products (id, title, slug, price, tenant_id) VALUES ($1, 'Webhook IT', $2, 1000, $3)`, []any{productID, "it-webhook-" + suffix, tenantID}},
-		{`INSERT INTO product_variants (id, product_id, price, stock) VALUES ($1, $2, 1000, 10)`, []any{variantID, productID}},
-	} {
-		if _, err := pool.Exec(ctx, s.sql, s.args...); err != nil {
-			t.Fatalf("setup %q: %v", s.sql, err)
-		}
+	_, err = e.d.Pool.Exec(ctx, `UPDATE orders SET applied_voucher_code = $2, pricing_discount = 500 WHERE id = $1`, orderID, code)
+	require.NoError(t, err)
+	return func() string {
+		return fmt.Sprintf("usages=%d used_count=%d",
+			e.d.Int(`SELECT count(*) FROM voucher_usages WHERE order_id = $1`, orderID),
+			e.d.Int(`SELECT used_count FROM vouchers WHERE code = $1 AND tenant_id = $2`, code, e.tenant))
 	}
+}
 
-	type ids struct{ order, reservation, payment uuid.UUID }
-	newOrder := func(t *testing.T, orderStatus, reservationStatus string) ids {
-		t.Helper()
-		o := ids{uuid.New(), uuid.New(), uuid.New()}
-		for _, s := range []struct {
-			sql  string
-			args []any
-		}{
-			{`INSERT INTO orders (id, status, pricing_subtotal, pricing_total, tenant_id) VALUES ($1, $2::order_status, 2000, 2000, $3)`, []any{o.order, orderStatus, tenantID}},
-			{`INSERT INTO inventory_reservations (id, tenant_id, order_id, product_id, variant_id, qty, status, expires_at) VALUES ($1, $2, $3, $4, $5, 2, $6::inventory_reservation_status, now() + interval '10 minutes')`, []any{o.reservation, tenantID, o.order, productID, variantID, reservationStatus}},
-			{`INSERT INTO payments (id, order_id, status, amount, tenant_id) VALUES ($1, $2, 'PENDING', 2000, $3)`, []any{o.payment, o.order, tenantID}},
-		} {
-			if _, err := pool.Exec(ctx, s.sql, s.args...); err != nil {
-				t.Fatalf("setup %q: %v", s.sql, err)
-			}
-		}
-		return o
-	}
-	readBack := func(t *testing.T, o ids) string {
-		t.Helper()
-		var order, res, pay string
-		if err := pool.QueryRow(ctx, `SELECT
-			(SELECT status::text FROM orders WHERE id = $1),
-			(SELECT status::text FROM inventory_reservations WHERE id = $2),
-			(SELECT status::text FROM payments WHERE id = $3)`, o.order, o.reservation, o.payment).Scan(&order, &res, &pay); err != nil {
-			t.Fatalf("read back: %v", err)
-		}
-		return fmt.Sprintf("order=%s reservation=%s payment=%s", order, res, pay)
-	}
-	deliverStatus := func(t *testing.T, store webhookStore, o ids, status string, rec *eventRecorder) int {
-		t.Helper()
-		logger := zerolog.New(zerolog.NewTestWriter(t))
-		h := Webhook{
-			Q:         dbgen.New(pool),
-			Pool:      pool,
-			Providers: map[string]Provider{"midtrans": fixedProvider{orderID: o.order.String(), status: status, amount: 2000}},
-			Events:    &events.Bus{Store: rec},
-			Logger:    &logger,
-			Voucher:   &voucher.Service{},
-			store:     store,
-		}
-		router := chi.NewRouter()
-		router.Post("/api/v1/webhooks/{provider}", h.Handle)
-		w := httptest.NewRecorder()
-		router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/midtrans", strings.NewReader(`{}`)))
-		return w.Code
-	}
-	deliver := func(t *testing.T, store webhookStore, o ids) (int, *eventRecorder) {
-		t.Helper()
-		rec := &eventRecorder{}
-		return deliverStatus(t, store, o, "PAID", rec), rec
-	}
-	real := pgWebhookStore{q: dbgen.New(pool), pool: pool}
+// The voucher is settled on the webhook's settlement transaction: a PAID
+// delivery records one usage, and a duplicate delivery adds nothing.
+func TestWebhookIntegration_PaidSettlesVoucherOnce(t *testing.T) {
+	e := newWebhookEnv(t)
+	e.h.Voucher = &voucher.Service{Q: e.h.Q}
+	r := chi.NewRouter()
+	r.Post("/webhooks/payment/{provider}", e.h.Handle)
+	e.router = r
+	o := e.order(dbgen.OrderStatusPENDINGPAYMENT, dbgen.PaymentStatusPENDING, dbgen.InventoryReservationStatusRESERVED)
+	state := e.withVoucher(t, o.ID)
+	require.Equal(t, http.StatusNoContent, e.post(t, o.ID, "PAID", 1))
+	require.Equal(t, http.StatusNoContent, e.post(t, o.ID, "PAID", 2))
+	require.Equal(t, "PAID", e.d.OrderStatus(o.ID))
+	require.Equal(t, "usages=1 used_count=1", state())
+}
 
-	t.Run("live reservation settles to PAID", func(t *testing.T) {
-		o := newOrder(t, "PENDING_PAYMENT", "RESERVED")
-		code, rec := deliver(t, real, o)
-		if code != http.StatusNoContent {
-			t.Fatalf("status = %d", code)
-		}
-		if got, want := readBack(t, o), "order=PAID reservation=COMMITTED payment=PAID"; got != want {
-			t.Fatalf("got  %s\nwant %s", got, want)
-		}
-		if rec.count(events.TopicOrderPaid) != 1 || rec.count(events.TopicPaymentRefundNeeded) != 0 {
-			t.Fatalf("events = %v", rec.topics)
-		}
-	})
-
-	t.Run("cancelled order is not resurrected", func(t *testing.T) {
-		o := newOrder(t, "CANCELLED", "RELEASED")
-		code, rec := deliver(t, real, o)
-		if code != http.StatusNoContent {
-			t.Fatalf("status = %d", code)
-		}
-		if got, want := readBack(t, o), "order=CANCELLED reservation=RELEASED payment=PAID"; got != want {
-			t.Fatalf("got  %s\nwant %s", got, want)
-		}
-		if rec.count(events.TopicPaymentRefundNeeded) != 1 || rec.count(events.TopicOrderPaid) != 0 {
-			t.Fatalf("events = %v", rec.topics)
-		}
-	})
-
-	t.Run("refused transition rolls back the reservation commit", func(t *testing.T) {
-		o := newOrder(t, "CANCELLED", "RESERVED")
-		code, rec := deliver(t, staleOrderStore{real}, o)
-		if code != http.StatusNoContent {
-			t.Fatalf("status = %d", code)
-		}
-		if got, want := readBack(t, o), "order=CANCELLED reservation=RESERVED payment=PAID"; got != want {
-			t.Fatalf("got  %s\nwant %s", got, want)
-		}
-		if rec.count(events.TopicPaymentRefundNeeded) != 1 || rec.count(events.TopicOrderPaid) != 0 {
-			t.Fatalf("events = %v", rec.topics)
-		}
-		if got := rec.payloads[0]["orderStatus"]; got != "CANCELLED" {
-			t.Fatalf("refund_needed orderStatus = %v, want the current CANCELLED", got)
-		}
-	})
-
-	t.Run("pending after paid keeps the payment PAID and never flags a refund", func(t *testing.T) {
-		o := newOrder(t, "PENDING_PAYMENT", "RESERVED")
-		rec := &eventRecorder{}
-		want := "order=PAID reservation=COMMITTED payment=PAID"
-		for i, status := range []string{"PAID", "pending", "PAID"} {
-			if code := deliverStatus(t, real, o, status, rec); code != http.StatusNoContent {
-				t.Fatalf("delivery %d (%s): status = %d", i, status, code)
-			}
-			if got := readBack(t, o); got != want {
-				t.Fatalf("after delivery %d (%s): got %s, want %s", i, status, got, want)
-			}
-		}
-		if rec.count(events.TopicOrderPaid) != 1 || rec.count(events.TopicPaymentRefundNeeded) != 0 {
-			t.Fatalf("events = %v, want exactly one order.paid and no refund_needed", rec.topics)
-		}
-	})
-	// withVoucher creates a voucher of the fixture tenant and applies it to
-	// the order; voucherState reports the order's usage rows and used_count.
-	withVoucher := func(t *testing.T, o ids, name string) string {
-		t.Helper()
-		code := "IT-VOUCHER-" + suffix + "-" + name
-		if _, err := pool.Exec(ctx, `INSERT INTO vouchers (code, value, tenant_id) VALUES ($1, 500, $2)`, code, tenantID); err != nil {
-			t.Fatalf("insert voucher: %v", err)
-		}
-		if _, err := pool.Exec(ctx, `UPDATE orders SET applied_voucher_code = $2, pricing_discount = 500 WHERE id = $1`, o.order, code); err != nil {
-			t.Fatalf("apply voucher: %v", err)
-		}
-		return code
-	}
-	voucherState := func(t *testing.T, o ids, code string) string {
-		t.Helper()
-		var usages, used int
-		if err := pool.QueryRow(ctx, `SELECT
-			(SELECT COUNT(*) FROM voucher_usages WHERE order_id = $1),
-			(SELECT used_count FROM vouchers WHERE code = $2)`, o.order, code).Scan(&usages, &used); err != nil {
-			t.Fatalf("read voucher state: %v", err)
-		}
-		return fmt.Sprintf("usages=%d used_count=%d", usages, used)
-	}
-
-	t.Run("voucher settlement rolls back with the transaction", func(t *testing.T) {
-		o := newOrder(t, "PENDING_PAYMENT", "RESERVED")
-		code := withVoucher(t, o, "rollback")
-		h := Webhook{Voucher: &voucher.Service{}}
-		tx, err := real.Begin(ctx)
-		if err != nil {
-			t.Fatalf("begin: %v", err)
-		}
-		defer func() { _ = tx.Rollback(ctx) }()
-		orderID := pgtype.UUID{Bytes: o.order, Valid: true}
-		out, whe := h.settleInTx(ctx, tx.Queries(), pgtype.UUID{Bytes: tenantID, Valid: true}, orderID,
-			WebhookVerifyResult{Valid: true, OrderID: o.order.String(), Status: "PAID", Amount: 2000})
-		if whe != nil {
-			t.Fatalf("settleInTx: %d %s %v", whe.status, whe.code, whe.err)
-		}
-		if !out.settled {
-			t.Fatal("order was not settled")
-		}
-		v, err := tx.Queries().GetVoucherByCodeForUpdate(ctx, code)
-		if err != nil {
-			t.Fatalf("read voucher in tx: %v", err)
-		}
-		if _, err := tx.Queries().GetVoucherUsageByOrder(ctx, dbgen.GetVoucherUsageByOrderParams{VoucherID: v.ID, OrderID: orderID}); err != nil || v.UsedCount != 1 {
-			t.Fatalf("inside the tx: usage err=%v used_count=%d, want a usage row and used_count 1", err, v.UsedCount)
-		}
-		if err := tx.Rollback(ctx); err != nil {
-			t.Fatalf("rollback: %v", err)
-		}
-		if got, want := voucherState(t, o, code), "usages=0 used_count=0"; got != want {
-			t.Fatalf("after rollback got %s, want %s", got, want)
-		}
-	})
-
-	t.Run("paid delivery settles the voucher once", func(t *testing.T) {
-		o := newOrder(t, "PENDING_PAYMENT", "RESERVED")
-		code := withVoucher(t, o, "happy")
-		rec := &eventRecorder{}
-		if status := deliverStatus(t, real, o, "PAID", rec); status != http.StatusNoContent {
-			t.Fatalf("status = %d", status)
-		}
-		if got, want := readBack(t, o), "order=PAID reservation=COMMITTED payment=PAID"; got != want {
-			t.Fatalf("got  %s\nwant %s", got, want)
-		}
-		if got, want := voucherState(t, o, code), "usages=1 used_count=1"; got != want {
-			t.Fatalf("got %s, want %s", got, want)
-		}
-	})
-
-	t.Run("refund-needed delivery does not settle the voucher", func(t *testing.T) {
-		o := newOrder(t, "CANCELLED", "RELEASED")
-		code := withVoucher(t, o, "refund")
-		rec := &eventRecorder{}
-		if status := deliverStatus(t, real, o, "PAID", rec); status != http.StatusNoContent {
-			t.Fatalf("status = %d", status)
-		}
-		if rec.count(events.TopicPaymentRefundNeeded) != 1 {
-			t.Fatalf("events = %v, want payment.refund_needed", rec.topics)
-		}
-		if got, want := voucherState(t, o, code), "usages=0 used_count=0"; got != want {
-			t.Fatalf("got %s, want %s", got, want)
-		}
-	})
+// A voucher failure rolls the whole settlement back, including the usage row
+// the settler already wrote: the order stays payable and the provider retry
+// (the replay key is released on the 500) can settle it.
+func TestWebhookIntegration_VoucherFailureRollsBackSettlement(t *testing.T) {
+	e := newWebhookEnv(t)
+	e.h.Voucher = failingSettler{inner: &voucher.Service{Q: e.h.Q}}
+	r := chi.NewRouter()
+	r.Post("/webhooks/payment/{provider}", e.h.Handle)
+	e.router = r
+	o := e.order(dbgen.OrderStatusPENDINGPAYMENT, dbgen.PaymentStatusPENDING, dbgen.InventoryReservationStatusRESERVED)
+	state := e.withVoucher(t, o.ID)
+	require.Equal(t, http.StatusInternalServerError, e.post(t, o.ID, "PAID", 1))
+	require.Equal(t, "PENDING_PAYMENT", e.d.OrderStatus(o.ID))
+	require.Equal(t, "PENDING", e.d.PaymentStatus(o.PaymentID))
+	require.Equal(t, "RESERVED", e.d.ReservationStatus(o.ReservationIDs[0]))
+	require.Equal(t, "usages=0 used_count=0", state())
+	require.Equal(t, 0, e.d.Events(o.ID, events.TopicOrderPaid))
 }

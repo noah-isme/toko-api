@@ -22,21 +22,25 @@ import (
 	"github.com/noah-isme/backend-toko/internal/cart"
 	"github.com/noah-isme/backend-toko/internal/common"
 	dbgen "github.com/noah-isme/backend-toko/internal/db/gen"
-	"github.com/noah-isme/backend-toko/internal/events"
+	"github.com/noah-isme/backend-toko/internal/db/txretry"
 	"github.com/noah-isme/backend-toko/internal/lock"
 	"github.com/noah-isme/backend-toko/internal/obs"
 	"github.com/noah-isme/backend-toko/internal/tenant"
 )
 
+// ErrOrderNotPayable is returned by CreateIntent when the order is no longer
+// PENDING_PAYMENT (expired, cancelled or paid while the intent was created).
+var ErrOrderNotPayable = errors.New("order is no longer pending payment")
+
 // Service coordinates payment intents and status retrieval.
 type Service struct {
-	Q               *dbgen.Queries
+	Q *dbgen.Queries
+	// Pool lets CreateIntent store the new payment under the order row lock.
+	// Without it (unit tests) the payment is inserted without the lock.
+	Pool            *pgxpool.Pool
 	Provider        Provider
 	IntentTTL       time.Duration
 	CallbackBaseURL string
-	// Pool runs the payable guard transaction in CreateIntent. Nil skips the
-	// guard with a warning (unit tests only).
-	Pool *pgxpool.Pool
 	// Logger is optional; nil disables payment warnings.
 	Logger *zerolog.Logger
 	// Locker serialises CreateIntent per order. Nil runs without the lock and
@@ -47,9 +51,6 @@ type Service struct {
 	// LockAcquireTimeout bounds the wait for the per-order lock; <= 0 means
 	// 20 s (provider timeout 15 s + 5 s).
 	LockAcquireTimeout time.Duration
-	// Events receives order.canceled when the payable guard cancels an order
-	// whose reservation expired. Nil skips the event.
-	Events *events.Bus
 
 	nilLockerWarn sync.Once
 }
@@ -190,7 +191,7 @@ const (
 // a store failure (fail open).
 const intentLockAttemptTimeout = 2 * time.Second
 
-// acquireIntentLock polls Locker.TryLock until it gets the lock, the
+// acquireIntentLock polls Locker.TryAcquire until it gets the lock, the
 // acquisition timeout passes while another holder has it (lockHeld), or the
 // lock store returns an error (lockUnavailable). It does not use
 // Locker.WithLock because that cannot tell "held by someone else" apart from
@@ -205,7 +206,7 @@ func (s *Service) acquireIntentLock(ctx context.Context, key string, ttl, timeou
 	held := false
 	for {
 		attemptCtx, attemptCancel := context.WithTimeout(acquireCtx, intentLockAttemptTimeout)
-		release, ok, err := s.Locker.TryLock(attemptCtx, key, ttl)
+		release, ok, err := s.Locker.TryAcquire(attemptCtx, key, ttl)
 		attemptCancel()
 		if err != nil {
 			if held && acquireCtx.Err() != nil {
@@ -227,9 +228,9 @@ func (s *Service) acquireIntentLock(ctx context.Context, key string, ttl, timeou
 	}
 }
 
-// createIntentLocked loads the order, checks tenant, status and amount, runs
-// the payable guard, reuses a live PENDING intent or asks the provider for a
-// new one and inserts it. CreateIntent calls it while holding the per-order
+// createIntentLocked loads the order, checks tenant, status and amount,
+// reuses a live PENDING intent or asks the provider for a new one and stores
+// it under the order row lock (storePayment). CreateIntent calls it while holding the per-order
 // lock (or without it when the lock store fails).
 func (s *Service) createIntentLocked(ctx context.Context, tenantUUID, orderUUID pgtype.UUID, orderID string, amount int64, channel, cbBase string, span trace.Span, m *intentMetrics) (dbgen.Payment, error) {
 	var zero dbgen.Payment
@@ -245,29 +246,12 @@ func (s *Service) createIntentLocked(ctx context.Context, tenantUUID, orderUUID 
 		return zero, common.NewAppError("NOT_FOUND", "order not found", http.StatusNotFound, nil)
 	}
 	if order.Status != dbgen.OrderStatusPENDINGPAYMENT {
-		return zero, errOrderNotPayable(fmt.Sprintf("order status %s does not allow payment", order.Status))
+		return zero, errNotPayable(order.Status)
 	}
 	expectedAmount := order.PricingTotal
 	if amount > 0 && amount != expectedAmount {
 		return zero, fmt.Errorf("amount mismatch: got %d expected %d", amount, expectedAmount)
 	}
-	// Refuse a payment for an order whose stock reservation is gone, and cancel
-	// it, before reusing or creating an intent.
-	if s.Pool != nil {
-		guard, err := s.runPayableGuard(ctx, tenantUUID, order)
-		if guard.Cancelled {
-			// The guard's transaction committed the cancellation.
-			s.emitGuardCancellation(ctx, order)
-		}
-		if err != nil {
-			return zero, err
-		}
-		// The provider intent must not outlive the stock reservation.
-		ttl = capIntentTTL(ttl, guard.LiveUntil, time.Now())
-	} else if s.Logger != nil {
-		s.Logger.Warn().Str("orderId", orderID).Msg("payment: no database pool configured; payable guard skipped")
-	}
-
 	existing, err := s.Q.GetLatestPaymentByOrder(ctx, orderUUID)
 	if err == nil {
 		if existing.Status == dbgen.PaymentStatusPAID {
@@ -331,7 +315,7 @@ func (s *Service) createIntentLocked(ctx context.Context, tenantUUID, orderUUID 
 		expiresAt.Valid = true
 		expiresAt.Time = time.Now().Add(ttl)
 	}
-	payment, err := s.Q.CreatePayment(ctx, dbgen.CreatePaymentParams{
+	params := dbgen.CreatePaymentParams{
 		OrderID:         orderUUID,
 		Provider:        pgtype.Text{String: providerName, Valid: providerName != ""},
 		Channel:         pgtype.Text{String: channel, Valid: strings.TrimSpace(channel) != ""},
@@ -342,15 +326,14 @@ func (s *Service) createIntentLocked(ctx context.Context, tenantUUID, orderUUID 
 		Amount:          pgtype.Int8{Int64: expectedAmount, Valid: true},
 		ExpiresAt:       expiresAt,
 		TenantID:        order.TenantID,
-	})
+	}
+	payment, err := s.storePayment(ctx, params, payload)
 	if err != nil {
+		if errors.Is(err, ErrOrderNotPayable) {
+			m.result = "not_payable"
+		}
 		return zero, err
 	}
-	_ = s.Q.InsertPaymentEvent(ctx, dbgen.InsertPaymentEventParams{
-		PaymentID: payment.ID,
-		Status:    dbgen.PaymentStatusPENDING,
-		Payload:   payload,
-	})
 	return payment, nil
 }
 
@@ -366,6 +349,52 @@ type statusQueries interface {
 }
 
 var _ statusQueries = (*dbgen.Queries)(nil)
+
+// storePayment inserts the new intent. The provider call above can take
+// seconds, so the order is locked and re-checked here: an order that the
+// checkout-expiry job, a webhook or a cancel moved out of PENDING_PAYMENT in
+// the meantime gets no live payment link.
+func (s *Service) storePayment(ctx context.Context, params dbgen.CreatePaymentParams, payload []byte) (dbgen.Payment, error) {
+	insert := func(ctx context.Context, q *dbgen.Queries) (dbgen.Payment, error) {
+		payment, err := q.CreatePayment(ctx, params)
+		if err != nil {
+			return dbgen.Payment{}, err
+		}
+		if err := q.InsertPaymentEvent(ctx, dbgen.InsertPaymentEventParams{
+			PaymentID: payment.ID,
+			Status:    dbgen.PaymentStatusPENDING,
+			Payload:   payload,
+		}); err != nil {
+			return dbgen.Payment{}, err
+		}
+		return payment, nil
+	}
+	if s.Pool == nil {
+		return insert(ctx, s.Q)
+	}
+	var payment dbgen.Payment
+	err := txretry.Run(ctx, txretry.DefaultAttempts, func(ctx context.Context) error {
+		tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		q := s.Q.WithTx(tx)
+		order, err := q.GetOrderByIDForUpdate(ctx, params.OrderID)
+		if err != nil {
+			return fmt.Errorf("lock order: %w", err)
+		}
+		if order.Status != dbgen.OrderStatusPENDINGPAYMENT {
+			return errNotPayable(order.Status)
+		}
+		payment, err = insert(ctx, q)
+		if err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
+	})
+	return payment, err
+}
 
 // ConsolidatedStatus returns the best-known status for an order payment.
 func (s *Service) ConsolidatedStatus(ctx context.Context, orderID string) (string, error) {
@@ -406,6 +435,8 @@ func consolidatedStatus(ctx context.Context, q statusQueries, orderUUID pgtype.U
 		return "PAID", nil
 	case dbgen.OrderStatusCANCELLED:
 		return "FAILED", nil
+	case dbgen.OrderStatusEXPIRED:
+		return "EXPIRED", nil
 	case dbgen.OrderStatusPENDINGPAYMENT:
 		fallthrough
 	default:

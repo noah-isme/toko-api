@@ -38,7 +38,7 @@ func (f *fakeReplayStore) SetNX(ctx context.Context, key string, value interface
 func TestWebhookReplayProtection(t *testing.T) {
 	t.Parallel()
 
-	ctx := tenantCtx()
+	ctx := context.Background()
 	orderID := uuid.New()
 	userID := uuid.New()
 
@@ -53,7 +53,7 @@ func TestWebhookReplayProtection(t *testing.T) {
 		NotifyOnDelivered:      true,
 	}
 
-	_, err := svc.Create(ctx, toPGUUID(orderID), "jne", "TRACK123")
+	_, err := svc.Create(ctx, testTenantID, toPGUUID(orderID), "jne", "TRACK123")
 	require.NoError(t, err)
 
 	replay := &fakeReplayStore{results: []bool{true, false}}
@@ -96,7 +96,7 @@ func newWebhookFixture(t *testing.T) (*shipping.Service, *mockQueries, uuid.UUID
 	queries := newMockQueries()
 	queries.addOrder(dbgen.Order{ID: toPGUUID(orderID), UserID: toPGUUID(uuid.New()), Status: dbgen.OrderStatusPAID}, "buyer@example.com")
 	svc := &shipping.Service{Q: queries}
-	_, err := svc.Create(tenantCtx(), toPGUUID(orderID), "jne", "TRACK123")
+	_, err := svc.Create(context.Background(), testTenantID, toPGUUID(orderID), "jne", "TRACK123")
 	require.NoError(t, err)
 	return svc, queries, orderID
 }

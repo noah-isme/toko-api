@@ -11,11 +11,25 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const listActiveTenantIDs = `-- name: ListActiveTenantIDs :many
-SELECT id FROM tenants WHERE status = 'active' ORDER BY id
+const getTenantTimezone = `-- name: GetTenantTimezone :one
+SELECT timezone FROM tenants WHERE id = $1
 `
 
-// Tenants the worker's reservation sweep visits. Only active tenants are swept.
+func (q *Queries) GetTenantTimezone(ctx context.Context, id pgtype.UUID) (string, error) {
+	row := q.db.QueryRow(ctx, getTenantTimezone, id)
+	var timezone string
+	err := row.Scan(&timezone)
+	return timezone, err
+}
+
+const listActiveTenantIDs = `-- name: ListActiveTenantIDs :many
+SELECT id
+FROM tenants
+WHERE status = 'active'
+ORDER BY created_at, id
+`
+
+// Tenants the periodic worker jobs iterate over.
 func (q *Queries) ListActiveTenantIDs(ctx context.Context) ([]pgtype.UUID, error) {
 	rows, err := q.db.Query(ctx, listActiveTenantIDs)
 	if err != nil {

@@ -25,8 +25,11 @@ import (
 	"github.com/noah-isme/backend-toko/internal/catalog"
 	"github.com/noah-isme/backend-toko/internal/common"
 	dbgen "github.com/noah-isme/backend-toko/internal/db/gen"
+	"github.com/noah-isme/backend-toko/internal/db/txretry"
 	"github.com/noah-isme/backend-toko/internal/events"
 	"github.com/noah-isme/backend-toko/internal/obs"
+	"github.com/noah-isme/backend-toko/internal/reservation"
+	"github.com/noah-isme/backend-toko/internal/tenant"
 	"github.com/noah-isme/backend-toko/internal/voucher"
 )
 
@@ -41,193 +44,82 @@ type Webhook struct {
 	Events       *events.Bus
 	CatalogCache *catalog.Cache
 	Analytics    *analytics.Service
-	// Logger is optional; nil disables webhook warnings (including the
-	// refund-needed warning, which is then only visible as an event).
+	// Logger is optional; it reports late payments and settlement anomalies.
 	Logger *zerolog.Logger
-
-	// store replaces Q/Pool in unit tests.
-	store webhookStore
 }
 
 // VoucherSettler records voucher usage as part of order settlement, on the
-// settlement transaction's queries so a rollback also undoes the usage row and
-// the used_count increment.
+// settlement transaction's queries (q), so a rollback also undoes the usage
+// row and the used_count increment. *voucher.Service implements it.
 type VoucherSettler interface {
-	SettleTx(ctx context.Context, q voucher.SettleQueries, code string, orderID pgtype.UUID, userID pgtype.UUID, amount int64) error
+	SettleTx(ctx context.Context, q voucher.SettleQueries, tenantID pgtype.UUID, code string, orderID pgtype.UUID, userID pgtype.UUID, amount int64) error
 }
 
-// webhookQueries is the slice of *dbgen.Queries the webhook runs inside its
-// settlement transaction, plus InSavepoint, which runs fn on a nested
-// transaction (SAVEPOINT) so a refused settlement can be undone on its own
-// while the payment status write survives.
-type webhookQueries interface {
-	ListInventoryReservationsByOrderForUpdate(ctx context.Context, arg dbgen.ListInventoryReservationsByOrderForUpdateParams) ([]dbgen.InventoryReservation, error)
-	GetLatestPaymentByOrderForTenant(ctx context.Context, arg dbgen.GetLatestPaymentByOrderForTenantParams) (dbgen.Payment, error)
-	UpdatePaymentStatus(ctx context.Context, arg dbgen.UpdatePaymentStatusParams) error
-	InsertPaymentEvent(ctx context.Context, arg dbgen.InsertPaymentEventParams) error
-	GetOrderByID(ctx context.Context, id pgtype.UUID) (dbgen.Order, error)
-	ListOrderItemsForStock(ctx context.Context, orderID pgtype.UUID) ([]dbgen.ListOrderItemsForStockRow, error)
-	TransitionInventoryReservation(ctx context.Context, arg dbgen.TransitionInventoryReservationParams) (dbgen.InventoryReservation, error)
-	CommitFlashSaleReservations(ctx context.Context, orderID pgtype.UUID) error
-	UpdateOrderStatusIfAllowedForTenant(ctx context.Context, arg dbgen.UpdateOrderStatusIfAllowedForTenantParams) (pgtype.UUID, error)
-	ReleaseVariantStock(ctx context.Context, arg dbgen.ReleaseVariantStockParams) error
-	ReleaseFlashSaleReservations(ctx context.Context, orderID pgtype.UUID) error
-	UpdateOrderStatus(ctx context.Context, arg dbgen.UpdateOrderStatusParams) error
-	// Voucher settlement (voucher.SettleQueries), locked last.
-	GetVoucherByCodeForUpdate(ctx context.Context, code string) (dbgen.Voucher, error)
-	GetVoucherUsageByOrder(ctx context.Context, arg dbgen.GetVoucherUsageByOrderParams) (dbgen.VoucherUsage, error)
-	InsertVoucherUsage(ctx context.Context, arg dbgen.InsertVoucherUsageParams) error
-	IncreaseVoucherUsedCount(ctx context.Context, id pgtype.UUID) error
-	InSavepoint(ctx context.Context, fn func(q webhookQueries) error) error
-}
+// refundReasonOrderNotPayable labels toko_payment_refund_needed_total for a
+// late payment (PAID for an order that is no longer PENDING_PAYMENT).
+const refundReasonOrderNotPayable = "order_not_payable"
 
-// webhookTx is the settlement transaction.
-type webhookTx interface {
-	Queries() webhookQueries
-	Commit(ctx context.Context) error
-	Rollback(ctx context.Context) error
-}
-
-// webhookStore provides the reads made outside the transaction and opens it.
-type webhookStore interface {
-	GetOrderByID(ctx context.Context, id pgtype.UUID) (dbgen.Order, error)
-	GetUserByID(ctx context.Context, id pgtype.UUID) (dbgen.GetUserByIDRow, error)
-	Begin(ctx context.Context) (webhookTx, error)
-}
-
-// pgWebhookStore is the production webhookStore. Without a Pool the queries
-// run without a transaction (and InSavepoint cannot undo anything); only unit
-// tests and misconfigured setups do that.
-type pgWebhookStore struct {
-	q    *dbgen.Queries
-	pool *pgxpool.Pool
-}
-
-func (s pgWebhookStore) GetOrderByID(ctx context.Context, id pgtype.UUID) (dbgen.Order, error) {
-	return s.q.GetOrderByID(ctx, id)
-}
-
-func (s pgWebhookStore) GetUserByID(ctx context.Context, id pgtype.UUID) (dbgen.GetUserByIDRow, error) {
-	return s.q.GetUserByID(ctx, id)
-}
-
-func (s pgWebhookStore) Begin(ctx context.Context) (webhookTx, error) {
-	if s.pool == nil {
-		return pgWebhookTx{q: txWebhookQueries{Queries: s.q}}, nil
-	}
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
-		return nil, err
-	}
-	return pgWebhookTx{tx: tx, q: txWebhookQueries{Queries: s.q.WithTx(tx), tx: tx}}, nil
-}
-
-type pgWebhookTx struct {
-	tx pgx.Tx
-	q  txWebhookQueries
-}
-
-func (t pgWebhookTx) Queries() webhookQueries { return t.q }
-
-func (t pgWebhookTx) Commit(ctx context.Context) error {
-	if t.tx == nil {
-		return nil
-	}
-	return t.tx.Commit(ctx)
-}
-
-func (t pgWebhookTx) Rollback(ctx context.Context) error {
-	if t.tx == nil {
-		return nil
-	}
-	return t.tx.Rollback(ctx)
-}
-
-// txWebhookQueries binds the generated queries to a transaction and opens pgx
-// nested transactions (SAVEPOINTs) on it.
-type txWebhookQueries struct {
-	*dbgen.Queries
-	tx pgx.Tx
-}
-
-func (t txWebhookQueries) InSavepoint(ctx context.Context, fn func(q webhookQueries) error) error {
-	if t.tx == nil {
-		return fn(t)
-	}
-	sp, err := t.tx.Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("savepoint: %w", err)
-	}
-	if err := fn(txWebhookQueries{Queries: t.WithTx(sp), tx: sp}); err != nil {
-		if rbErr := sp.Rollback(ctx); rbErr != nil {
-			return errors.Join(err, fmt.Errorf("rollback savepoint: %w", rbErr))
-		}
-		return err
-	}
-	if err := sp.Commit(ctx); err != nil {
-		return fmt.Errorf("release savepoint: %w", err)
-	}
-	return nil
-}
-
-var _ webhookQueries = txWebhookQueries{}
-
-// webhookQueries carries the voucher settlement queries, so the settler runs
-// on the transaction.
-var _ voucher.SettleQueries = webhookQueries(nil)
-
-func (h Webhook) storeOrDefault() webhookStore {
-	if h.store != nil {
-		return h.store
-	}
-	return pgWebhookStore{q: h.Q, pool: h.Pool}
-}
-
-// webhookError is a non-2xx response decided inside the settlement.
+// webhookError is a handled failure that maps to an HTTP error response.
 type webhookError struct {
+	status  int
+	code    string
+	message string
+}
+
+func (e *webhookError) Error() string { return e.code + ": " + e.message }
+
+func fail(status int, code, message string) error {
+	return &webhookError{status: status, code: code, message: message}
+}
+
+// settlementResult describes what one settlement transaction changed. Events
+// are emitted from it after commit, and only for real state changes.
+type settlementResult struct {
+	order            dbgen.Order
+	payment          dbgen.Payment
+	newStatus        dbgen.PaymentStatus
+	paymentChanged   bool
+	settled          bool
+	late             bool
+	orderCanceled    bool
+	refundEventOnly  bool
+	slugs            []string
+	notCommittedRows int
+}
+
+// statusRecorder captures the response status so the replay key can be
+// dropped when the request did not succeed.
+type statusRecorder struct {
+	http.ResponseWriter
 	status int
-	code   string
-	err    error
 }
 
-func (e *webhookError) Error() string { return e.err.Error() }
-
-func whErr(status int, code string, err error) *webhookError {
-	return &webhookError{status: status, code: code, err: err}
+func (r *statusRecorder) WriteHeader(code int) {
+	if r.status == 0 {
+		r.status = code
+	}
+	r.ResponseWriter.WriteHeader(code)
 }
 
-// Refund-needed reasons carried in the payment.refund_needed event.
-const (
-	refundReasonOrderNotPayable   = "order_not_payable"
-	refundReasonNoReservation     = "no_committable_reservation"
-	refundNeededLogMessage        = "payment received for non-payable order: refund needed"
-	refundNeededEmitErrLogMessage = "payment.refund_needed event could not be emitted; refund this payment manually"
-	downgradeIgnoredLogMessage    = "payment webhook ignored: payment already PAID, non-PAID status cannot downgrade it"
-	refundedTerminalLogMessage    = "payment webhook ignored: payment already REFUNDED (terminal)"
-	providerRefundIgnoredLogMsg   = "provider refund notification ignored; use admin mark-refunded"
-)
-
-var (
-	errSettleOrderNotPayable = errors.New("order cannot move to PAID")
-	errSettleNoReservation   = errors.New("no committable reservation")
-)
-
-// webhookOutcome is what the settlement transaction decided.
-type webhookOutcome struct {
-	order         dbgen.Order
-	payment       dbgen.Payment
-	newStatus     dbgen.PaymentStatus
-	settled       bool   // this tx moved the order to PAID
-	orderCanceled bool   // this tx cancelled the order
-	refundReason  string // non-empty: this tx moved the payment to PAID but the order could not be settled
-	ignored       bool   // payment was already PAID and the delivery carried a non-PAID status: nothing was written
-	provider      string // verified provider key of the delivery (the {provider} path parameter), metric label
-	productSlugs  map[string]struct{}
+func (r *statusRecorder) Write(b []byte) (int, error) {
+	if r.status == 0 {
+		r.status = http.StatusOK
+	}
+	return r.ResponseWriter.Write(b)
 }
 
 // Handle processes webhook callbacks for the configured payment provider(s).
+//
+// Race safety: the settlement transaction locks the order row first (see the
+// lock order in internal/reservation), so it serialises with the
+// checkout-expiry job, customer cancel and admin confirmation. Payment rows
+// and events change only on a real state transition, which makes provider
+// retries and duplicate callbacks (Midtrans capture + settlement) idempotent.
+// A PAID callback for an order that is no longer PENDING_PAYMENT takes the
+// late-payment path: the payment is recorded PAID, the order is left alone,
+// payment.late is emitted for ops, and the response is 204.
 func (h Webhook) Handle(w http.ResponseWriter, r *http.Request) {
-	if (h.Q == nil && h.store == nil) || h.Providers == nil {
+	if h.Q == nil || h.Providers == nil {
 		common.JSONError(w, http.StatusInternalServerError, "PAYMENT_NOT_CONFIGURED", "webhook unavailable", nil)
 		return
 	}
@@ -269,6 +161,8 @@ func (h Webhook) Handle(w http.ResponseWriter, r *http.Request) {
 		common.JSONError(w, http.StatusUnauthorized, "INVALID_SIGNATURE", "signature verification failed", nil)
 		return
 	}
+	rec := &statusRecorder{ResponseWriter: w}
+	w = rec
 	if h.Replay != nil && h.ReplayTTL > 0 {
 		key := fmt.Sprintf("wh:%s:%s", providerKey, common.Sha256Hex(string(body)))
 		ok, err := h.Replay.SetNX(r.Context(), key, "1", h.ReplayTTL).Result()
@@ -282,16 +176,11 @@ func (h Webhook) Handle(w http.ResponseWriter, r *http.Request) {
 			common.JSONError(w, http.StatusConflict, "REPLAY", "duplicate webhook", nil)
 			return
 		}
-		// Every non-2xx exit from here on frees the key, so the provider's
-		// retry of a failed or aborted delivery is processed instead of being
-		// answered 409 REPLAY; a 204 keeps it to short-circuit duplicates.
+		// Only a successful delivery is remembered: when this request fails
+		// the provider's retry with the same body must be processed.
 		defer func() {
-			if outcome == "success" {
-				return
-			}
-			if err := h.Replay.Del(context.WithoutCancel(ctx), key).Err(); err != nil {
-				span.RecordError(err)
-				h.logError(err, result.OrderID, "", "payment webhook: could not release replay key")
+			if rec.status < 200 || rec.status >= 300 {
+				_ = h.Replay.Del(context.Background(), key).Err()
 			}
 		}()
 	}
@@ -305,347 +194,328 @@ func (h Webhook) Handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	span.SetAttributes(attribute.String("order.id", result.OrderID))
-	ctx = r.Context()
-	store := h.storeOrDefault()
+	newStatus := normaliseWebhookStatus(result.Status)
+	span.SetAttributes(attribute.String("payment.webhook.status", string(newStatus)))
 
-	// Tenant source: providers send no tenant header, so the request resolves
-	// to the default tenant. Take the tenant from the order itself with a
-	// plain, unlocked read (no lock, so the global lock order is unchanged).
-	orderRef, err := store.GetOrderByID(ctx, orderUUID)
+	var res settlementResult
+	err = txretry.Run(ctx, txretry.DefaultAttempts, func(ctx context.Context) error {
+		var txErr error
+		res, txErr = h.applyCallback(ctx, orderUUID, newStatus, result)
+		return txErr
+	})
 	if err != nil {
 		span.RecordError(err)
-		if errors.Is(err, pgx.ErrNoRows) {
-			common.JSONError(w, http.StatusNotFound, "PAYMENT_NOT_FOUND", "payment not found", nil)
+		var we *webhookError
+		if errors.As(err, &we) {
+			common.JSONError(w, we.status, we.code, we.message, nil)
 			return
 		}
-		common.JSONError(w, http.StatusInternalServerError, "ORDER_FETCH_ERROR", err.Error(), nil)
+		common.JSONError(w, http.StatusInternalServerError, "SETTLEMENT_ERROR", err.Error(), nil)
 		return
 	}
-	tenantID := orderRef.TenantID
-
-	tx, err := store.Begin(ctx)
-	if err != nil {
-		span.RecordError(err)
-		common.JSONError(w, http.StatusInternalServerError, "TX_ERROR", err.Error(), nil)
-		return
+	if res.refundEventOnly {
+		span.SetAttributes(attribute.Bool("payment.webhook.refund_event_only", true))
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	res, whe := h.settleInTx(ctx, tx.Queries(), tenantID, orderUUID, result)
-	if whe != nil {
-		span.RecordError(whe)
-		common.JSONError(w, whe.status, whe.code, whe.err.Error(), nil)
-		return
-	}
-	if err := tx.Commit(ctx); err != nil {
-		span.RecordError(err)
-		common.JSONError(w, http.StatusInternalServerError, "TX_COMMIT_ERROR", err.Error(), nil)
-		return
-	}
-	if res.ignored {
-		span.SetAttributes(attribute.String("payment.webhook.status", "ignored_after_paid"))
-		outcome = "success"
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	span.SetAttributes(attribute.String("payment.webhook.status", string(res.newStatus)))
-
-	order, payment, newStatus := res.order, res.payment, res.newStatus
 	if res.settled {
-		for slug := range res.productSlugs {
-			h.invalidateProductCache(ctx, slug)
-		}
-		h.clearAnalyticsCache(ctx)
+		h.afterSettlement(ctx, res.slugs)
 	}
-	if res.refundReason != "" {
-		res.provider = providerLabel
-		h.emitRefundNeeded(ctx, res)
-	}
-	if h.Events != nil {
-		canceled := events.OrderCanceled{OrderID: order.ID, PaymentID: payment.ID, Status: string(newStatus), UserID: order.UserID}
-		payload := map[string]any{
-			"orderId":   cart.UUIDString(order.ID),
-			"paymentId": cart.UUIDString(payment.ID),
-			"status":    string(newStatus),
-		}
-		if order.UserID.Valid {
-			payload["userId"] = cart.UUIDString(order.UserID)
-		}
-		if user, err := store.GetUserByID(ctx, order.UserID); err == nil && user.Email != "" {
-			payload["email"] = user.Email
-			canceled.Email = user.Email
-		}
-		switch newStatus {
-		case dbgen.PaymentStatusPAID:
-			// Only the delivery that actually settled the order announces it;
-			// duplicates and refund-needed payments emit no order.paid.
-			if res.settled {
-				_, _ = h.Events.Emit(ctx, events.TopicOrderPaid, order.ID, payload)
-			}
-		case dbgen.PaymentStatusFAILED:
-			_, _ = h.Events.Emit(ctx, events.TopicPaymentFailed, order.ID, payload)
-			if res.orderCanceled {
-				_, _ = h.Events.Emit(ctx, events.TopicOrderCanceled, order.ID, events.OrderCanceledPayload(canceled))
-			}
-		case dbgen.PaymentStatusEXPIRED:
-			_, _ = h.Events.Emit(ctx, events.TopicPaymentExpired, order.ID, payload)
-			if res.orderCanceled {
-				_, _ = h.Events.Emit(ctx, events.TopicOrderCanceled, order.ID, events.OrderCanceledPayload(canceled))
-			}
-		}
-	}
+	h.emitCallbackEvents(ctx, providerLabel, res)
 	outcome = "success"
+	if res.late {
+		outcome = "late"
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// settleInTx runs the webhook's database work inside the settlement
-// transaction. Lock order, for every status, is the global one: the order's
-// reservations (FOR UPDATE ORDER BY id) first, then the latest payment row
-// (FOR UPDATE), then the order row (taken by the conditional status update),
-// then the voucher: reservations -> payment -> order -> voucher (the voucher
-// row is locked last; no other voucher writer holds reservation/payment/order
-// locks, see plan Context 1c).
-func (h Webhook) settleInTx(ctx context.Context, q webhookQueries, tenantID, orderID pgtype.UUID, result WebhookVerifyResult) (webhookOutcome, *webhookError) {
-	var out webhookOutcome
-	reservations, err := q.ListInventoryReservationsByOrderForUpdate(ctx, dbgen.ListInventoryReservationsByOrderForUpdateParams{TenantID: tenantID, OrderID: orderID})
-	if err != nil {
-		return out, whErr(http.StatusInternalServerError, "RESERVATIONS_ERROR", err)
+// applyCallback runs the settlement transaction for one provider callback.
+func (h Webhook) applyCallback(ctx context.Context, orderID pgtype.UUID, newStatus dbgen.PaymentStatus, result WebhookVerifyResult) (settlementResult, error) {
+	res := settlementResult{newStatus: newStatus}
+	q := h.Q
+	var tx pgx.Tx
+	if h.Pool != nil {
+		var err error
+		tx, err = h.Pool.BeginTx(ctx, pgx.TxOptions{})
+		if err != nil {
+			return res, fmt.Errorf("begin: %w", err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		q = h.Q.WithTx(tx)
 	}
-	payment, err := q.GetLatestPaymentByOrderForTenant(ctx, dbgen.GetLatestPaymentByOrderForTenantParams{TenantID: tenantID, OrderID: orderID})
+	order, err := q.GetOrderByIDForUpdate(ctx, orderID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return out, whErr(http.StatusNotFound, "PAYMENT_NOT_FOUND", errors.New("payment not found"))
+			return res, fail(http.StatusNotFound, "ORDER_NOT_FOUND", "order not found")
 		}
-		return out, whErr(http.StatusInternalServerError, "PAYMENT_FETCH_ERROR", err)
+		return res, fmt.Errorf("lock order: %w", err)
 	}
-	if result.Amount > 0 && payment.Amount.Valid && payment.Amount.Int64 != result.Amount {
-		return out, whErr(http.StatusBadRequest, "AMOUNT_MISMATCH", errors.New("provider amount mismatch"))
-	}
-	newStatus := normaliseWebhookStatus(result.Status)
-	// Derived from the locked read: only the delivery that moves the payment
-	// to PAID settles (or flags a refund); a duplicate sees PAID already.
-	shouldSettle := newStatus == dbgen.PaymentStatusPAID && payment.Status != dbgen.PaymentStatusPAID
-
-	// REFUNDED is terminal: once an admin marked the payment refunded, no
-	// delivery (a re-sent settlement or pending) may write it back, settle
-	// the order again or re-flag a refund. A provider REFUNDED notification is
-	// acknowledged and ignored whatever the payment's state, so admin
-	// mark-refunded stays the single writer of REFUNDED on this path.
-	if payment.Status == dbgen.PaymentStatusREFUNDED || newStatus == dbgen.PaymentStatusREFUNDED {
-		msg := providerRefundIgnoredLogMsg
-		if payment.Status == dbgen.PaymentStatusREFUNDED {
-			msg = refundedTerminalLogMessage
-		}
-		if h.Logger != nil {
-			h.Logger.Warn().Str("orderId", cart.UUIDString(orderID)).Str("paymentId", cart.UUIDString(payment.ID)).
-				Str("paymentStatus", string(payment.Status)).Str("incomingStatus", string(newStatus)).Msg(msg)
-		}
-		out.ignored = true
-		return out, nil
-	}
-
-	// PAID is terminal for the payment: a later non-PAID delivery (an
-	// out-of-order pending/failed/expired notification) must not downgrade it,
-	// release stock or touch the order, and a following PAID delivery must not
-	// look like a fresh payment. Acknowledge it with a 204 and write nothing.
-	if payment.Status == dbgen.PaymentStatusPAID && newStatus != dbgen.PaymentStatusPAID {
-		if h.Logger != nil {
-			h.Logger.Warn().Str("orderId", cart.UUIDString(orderID)).Str("paymentId", cart.UUIDString(payment.ID)).
-				Str("incomingStatus", string(newStatus)).Msg(downgradeIgnoredLogMessage)
-		}
-		out.ignored = true
-		return out, nil
-	}
-
-	if err := q.UpdatePaymentStatus(ctx, dbgen.UpdatePaymentStatusParams{
-		ID:              payment.ID,
-		Status:          newStatus,
-		ProviderPayload: result.ProviderPayload,
-	}); err != nil {
-		return out, whErr(http.StatusInternalServerError, "PAYMENT_UPDATE_ERROR", err)
-	}
-	_ = q.InsertPaymentEvent(ctx, dbgen.InsertPaymentEventParams{
-		PaymentID: payment.ID,
-		Status:    newStatus,
-		Payload:   result.ProviderPayload,
-	})
-	payment.Status = newStatus
-
-	order, err := q.GetOrderByID(ctx, payment.OrderID)
+	res.order = order
+	payment, err := q.GetLatestPaymentByOrder(ctx, orderID)
 	if err != nil {
-		return out, whErr(http.StatusInternalServerError, "ORDER_FETCH_ERROR", err)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return res, fail(http.StatusNotFound, "PAYMENT_NOT_FOUND", "payment not found")
+		}
+		return res, fmt.Errorf("load payment: %w", err)
 	}
-	out.payment, out.newStatus = payment, newStatus
-
-	switch newStatus {
-	case dbgen.PaymentStatusPAID:
-		if shouldSettle {
-			if whe := h.settlePaid(ctx, q, tenantID, &order, reservations, &out); whe != nil {
-				return out, whe
+	res.payment = payment
+	if result.Amount > 0 && payment.Amount.Valid && payment.Amount.Int64 != result.Amount {
+		return res, fail(http.StatusBadRequest, "AMOUNT_MISMATCH", "provider amount mismatch")
+	}
+	if isRefundWebhookStatus(newStatus) || isRefundWebhookStatus(payment.Status) {
+		// Refund notifications, and any notification for a payment that has already
+		// been (partially) refunded, are recorded as events only: the admin refund
+		// flow is the single writer of payments.status and payments.refunded_amount.
+		// A re-delivered settlement therefore cannot move a refunded payment back to
+		// PAID, re-settle the order and voucher, or emit order.paid again.
+		if err := q.InsertPaymentEvent(ctx, dbgen.InsertPaymentEventParams{
+			PaymentID: payment.ID,
+			Status:    newStatus,
+			Payload:   result.ProviderPayload,
+		}); err != nil {
+			return res, fmt.Errorf("insert payment event: %w", err)
+		}
+		res.refundEventOnly = true
+		if tx != nil {
+			if err := tx.Commit(ctx); err != nil {
+				return res, fmt.Errorf("commit: %w", err)
 			}
 		}
-	case dbgen.PaymentStatusFAILED, dbgen.PaymentStatusEXPIRED:
-		// Release in variant_id order, like checkout and every other release
-		// path, so concurrent transactions lock product_variants rows in one
-		// order (the reservation rows themselves are already locked by id).
-		for _, reservation := range sortedByVariant(reservations) {
-			if _, transitionErr := q.TransitionInventoryReservation(ctx, dbgen.TransitionInventoryReservationParams{
-				ID: reservation.ID, FromStatus: dbgen.InventoryReservationStatusRESERVED, ToStatus: dbgen.InventoryReservationStatusRELEASED,
-			}); transitionErr == nil {
-				if releaseErr := q.ReleaseVariantStock(ctx, dbgen.ReleaseVariantStockParams{ID: reservation.VariantID, Qty: reservation.Qty}); releaseErr != nil {
-					return out, whErr(http.StatusInternalServerError, "STOCK_RELEASE_FAILED", releaseErr)
+		return res, nil
+	}
+	if paymentTransitionAllowed(payment.Status, newStatus) {
+		if err := q.UpdatePaymentStatus(ctx, dbgen.UpdatePaymentStatusParams{
+			ID:              payment.ID,
+			Status:          newStatus,
+			ProviderPayload: result.ProviderPayload,
+		}); err != nil {
+			return res, fmt.Errorf("update payment: %w", err)
+		}
+		if err := q.InsertPaymentEvent(ctx, dbgen.InsertPaymentEventParams{
+			PaymentID: payment.ID,
+			Status:    newStatus,
+			Payload:   result.ProviderPayload,
+		}); err != nil {
+			return res, fmt.Errorf("insert payment event: %w", err)
+		}
+		res.paymentChanged = true
+	}
+	if res.paymentChanged {
+		switch newStatus {
+		case dbgen.PaymentStatusPAID:
+			settled, slugs, notCommitted, err := h.settlePaid(ctx, q, order)
+			if err != nil {
+				return res, err
+			}
+			res.settled, res.slugs, res.notCommittedRows = settled, slugs, notCommitted
+			res.late = !settled
+			if settled {
+				res.order.Status = dbgen.OrderStatusPAID
+			}
+		case dbgen.PaymentStatusFAILED, dbgen.PaymentStatusEXPIRED:
+			if order.Status == dbgen.OrderStatusPENDINGPAYMENT {
+				target := dbgen.OrderStatusCANCELLED
+				if newStatus == dbgen.PaymentStatusEXPIRED {
+					target = dbgen.OrderStatusEXPIRED
 				}
-			} else if !errors.Is(transitionErr, pgx.ErrNoRows) {
-				return out, whErr(http.StatusInternalServerError, "RESERVATION_RELEASE_FAILED", transitionErr)
-			}
-		}
-		if err := q.ReleaseFlashSaleReservations(ctx, order.ID); err != nil {
-			return out, whErr(http.StatusInternalServerError, "FLASH_SALE_RELEASE_FAILED", err)
-		}
-		if order.Status == dbgen.OrderStatusPENDINGPAYMENT {
-			if err := q.UpdateOrderStatus(ctx, dbgen.UpdateOrderStatusParams{ID: order.ID, Status: dbgen.OrderStatusCANCELLED}); err == nil {
-				out.orderCanceled = true
-				order.Status = dbgen.OrderStatusCANCELLED
+				if _, err := q.UpdateOrderStatusIfAllowed(ctx, dbgen.UpdateOrderStatusIfAllowedParams{ID: order.ID, Status: target}); err != nil {
+					if !errors.Is(err, pgx.ErrNoRows) {
+						return res, fmt.Errorf("update order status: %w", err)
+					}
+				} else {
+					if _, err := reservation.ReleaseOrder(ctx, q, order.ID, dbgen.InventoryReservationStatusRELEASED); err != nil {
+						return res, err
+					}
+					res.orderCanceled = true
+					res.order.Status = target
+				}
 			}
 		}
 	}
-	out.order = order
-	return out, nil
+	if tx != nil {
+		if err := tx.Commit(ctx); err != nil {
+			return res, fmt.Errorf("commit: %w", err)
+		}
+	}
+	return res, nil
 }
 
-// settlePaid settles the order for a payment this transaction just moved to
-// PAID. Reservations are committed before the order is moved, and the order
-// moves only through the conditional PENDING_PAYMENT -> PAID transition, all
-// inside a savepoint: when the order cannot move to PAID, or no reservation
-// was committable although the order has reservation rows, the savepoint is
-// rolled back (no stock, flash-sale or voucher settlement), the payment stays
-// PAID and the outcome carries a refund-needed reason.
-func (h Webhook) settlePaid(ctx context.Context, q webhookQueries, tenantID pgtype.UUID, order *dbgen.Order, reservations []dbgen.InventoryReservation, out *webhookOutcome) *webhookError {
-	if order.Status != dbgen.OrderStatusPENDINGPAYMENT {
-		out.refundReason = refundReasonOrderNotPayable
-		return nil
+// settlePaid moves a PENDING_PAYMENT order to PAID through the status guard
+// and commits its reservations, flash-sale quota and voucher. It returns
+// settled=false, without touching anything, when the order is no longer
+// payable. The caller holds the order row lock.
+func (h Webhook) settlePaid(ctx context.Context, q *dbgen.Queries, order dbgen.Order) (bool, []string, int, error) {
+	if _, err := q.UpdateOrderStatusIfAllowed(ctx, dbgen.UpdateOrderStatusIfAllowedParams{ID: order.ID, Status: dbgen.OrderStatusPAID}); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil, 0, nil
+		}
+		return false, nil, 0, fmt.Errorf("update order status: %w", err)
 	}
-	err := q.InSavepoint(ctx, func(sq webhookQueries) error {
-		committed := 0
-		for _, reservation := range reservations {
-			if _, err := sq.TransitionInventoryReservation(ctx, dbgen.TransitionInventoryReservationParams{
-				ID:         reservation.ID,
-				FromStatus: dbgen.InventoryReservationStatusRESERVED,
-				ToStatus:   dbgen.InventoryReservationStatusCOMMITTED,
-			}); err != nil {
-				if errors.Is(err, pgx.ErrNoRows) {
-					continue // not RESERVED any more: counted as not committed
-				}
-				return whErr(http.StatusInternalServerError, "RESERVATION_COMMIT_FAILED", err)
-			}
-			committed++
-		}
-		if len(reservations) > 0 && committed == 0 {
-			return errSettleNoReservation
-		}
-		if err := sq.CommitFlashSaleReservations(ctx, order.ID); err != nil {
-			return whErr(http.StatusInternalServerError, "FLASH_SALE_COMMIT_FAILED", err)
-		}
-		if _, err := sq.UpdateOrderStatusIfAllowedForTenant(ctx, dbgen.UpdateOrderStatusIfAllowedForTenantParams{
-			TenantID: tenantID, ID: order.ID, Status: dbgen.OrderStatusPAID,
-		}); err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return errSettleOrderNotPayable
-			}
-			return whErr(http.StatusInternalServerError, "ORDER_UPDATE_ERROR", err)
-		}
-		return nil
-	})
-	var whe *webhookError
-	switch {
-	case err == nil:
-	case errors.Is(err, errSettleNoReservation):
-		out.refundReason = refundReasonNoReservation
-		return nil
-	case errors.Is(err, errSettleOrderNotPayable):
-		out.refundReason = refundReasonOrderNotPayable
-		// The order moved after our read; report its current status.
-		if current, readErr := q.GetOrderByID(ctx, order.ID); readErr == nil {
-			*order = current
-		}
-		return nil
-	case errors.As(err, &whe):
-		return whe
-	default:
-		return whErr(http.StatusInternalServerError, "SETTLEMENT_FAILED", err)
-	}
-	order.Status = dbgen.OrderStatusPAID
-	out.settled = true
-
 	items, err := q.ListOrderItemsForStock(ctx, order.ID)
 	if err != nil {
-		return whErr(http.StatusInternalServerError, "ORDER_ITEMS_ERROR", err)
+		return false, nil, 0, fmt.Errorf("list order items: %w", err)
 	}
-	out.productSlugs = make(map[string]struct{})
+	reservations, err := q.ListInventoryReservationsByOrder(ctx, order.ID)
+	if err != nil {
+		return false, nil, 0, fmt.Errorf("list reservations: %w", err)
+	}
+	seen := map[string]struct{}{}
+	var slugs []string
 	for _, it := range items {
 		if slug := strings.TrimSpace(it.Slug); slug != "" {
-			out.productSlugs[slug] = struct{}{}
+			if _, ok := seen[slug]; !ok {
+				seen[slug] = struct{}{}
+				slugs = append(slugs, slug)
+			}
 		}
 	}
+	notCommitted := 0
+	for _, res := range reservations {
+		if res.Status != dbgen.InventoryReservationStatusRESERVED {
+			if res.Status != dbgen.InventoryReservationStatusCOMMITTED {
+				notCommitted++
+			}
+			continue
+		}
+		if _, err := q.TransitionInventoryReservation(ctx, dbgen.TransitionInventoryReservationParams{
+			ID:         res.ID,
+			FromStatus: dbgen.InventoryReservationStatusRESERVED,
+			ToStatus:   dbgen.InventoryReservationStatusCOMMITTED,
+		}); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				notCommitted++
+				continue
+			}
+			return false, nil, 0, fmt.Errorf("commit reservation: %w", err)
+		}
+	}
+	if err := q.CommitFlashSaleReservations(ctx, order.ID); err != nil {
+		return false, nil, 0, fmt.Errorf("commit flash-sale reservations: %w", err)
+	}
 	if h.Voucher != nil && order.AppliedVoucherCode.Valid {
-		code := strings.TrimSpace(order.AppliedVoucherCode.String)
-		if code != "" {
+		if code := strings.TrimSpace(order.AppliedVoucherCode.String); code != "" {
 			amount := order.PricingDiscount
 			if amount < 0 {
 				amount = 0
 			}
-			if err := h.Voucher.SettleTx(ctx, q, code, order.ID, order.UserID, amount); err != nil {
-				return whErr(http.StatusInternalServerError, "VOUCHER_SETTLEMENT_FAILED", err)
+			// On the settlement transaction (vouchers are last in the lock
+			// order): a failure rolls back the whole settlement.
+			if err := h.Voucher.SettleTx(ctx, q, order.TenantID, code, order.ID, order.UserID, amount); err != nil {
+				return false, nil, 0, fmt.Errorf("settle voucher: %w", err)
 			}
 		}
 	}
-	return nil
+	return true, slugs, notCommitted, nil
 }
 
-// emitRefundNeeded records a payment that arrived for an order that could not
-// be settled. The payment stays PAID; operations refund it manually.
-func (h Webhook) emitRefundNeeded(ctx context.Context, res webhookOutcome) {
-	orderID := cart.UUIDString(res.order.ID)
-	paymentID := cart.UUIDString(res.payment.ID)
-	// No paid-lineage exemption: this runs only when this delivery moved its
-	// payment to PAID and the order could not follow, so an order that is
-	// already PAID means a second, genuine payment that must be refunded.
-	// Downgrade false alarms are handled earlier, in settleInTx.
-	if h.Logger != nil {
-		h.Logger.Warn().Str("orderId", orderID).Str("paymentId", paymentID).
-			Str("orderStatus", string(res.order.Status)).Str("reason", res.refundReason).
-			Msg(refundNeededLogMessage)
+func (h Webhook) afterSettlement(ctx context.Context, slugs []string) {
+	for _, slug := range slugs {
+		h.invalidateProductCache(ctx, slug)
 	}
-	obs.IncPaymentRefundNeeded(res.provider, res.refundReason)
-	if h.Events == nil {
-		h.logError(errors.New("event bus not configured"), orderID, paymentID, refundNeededEmitErrLogMessage)
+	h.clearAnalyticsCache(ctx)
+}
+
+// emitCallbackEvents emits domain events for the state changes of one
+// callback. Outbound webhooks are routed by the order's tenant.
+func (h Webhook) emitCallbackEvents(ctx context.Context, providerLabel string, res settlementResult) {
+	order := res.order
+	if order.TenantID.Valid {
+		ctx = tenant.WithTenant(ctx, cart.UUIDString(order.TenantID))
+	}
+	logger := h.logger()
+	if res.notCommittedRows > 0 {
+		logger.Warn().Str("order_id", cart.UUIDString(order.ID)).Int("count", res.notCommittedRows).
+			Msg("reservation_not_committed: order paid but some reservations were no longer RESERVED")
+	}
+	if res.late {
+		if obs.PaymentLateTotal != nil {
+			obs.PaymentLateTotal.WithLabelValues(providerLabel).Inc()
+		}
+		// Drives the PaymentRefundNeeded alert; the payment is listed by
+		// GET /admin/payments/refund-needed until it is marked refunded.
+		obs.IncPaymentRefundNeeded(providerLabel, refundReasonOrderNotPayable)
+		logger.Warn().
+			Str("order_id", cart.UUIDString(order.ID)).
+			Str("payment_id", cart.UUIDString(res.payment.ID)).
+			Str("tenant_id", cart.UUIDString(order.TenantID)).
+			Str("order_status", string(order.Status)).
+			Str("provider", providerLabel).
+			Msg("payment.late: payment captured for an order that is no longer payable; refund required")
+	}
+	if h.Events == nil || !res.paymentChanged {
 		return
 	}
-	var amount int64
-	if res.payment.Amount.Valid {
-		amount = res.payment.Amount.Int64
+	if res.late {
+		// No email or other recipient field: payment.late must never notify
+		// the customer (EmailNotifier sends to any payload "email").
+		payload := map[string]any{
+			"orderId":     cart.UUIDString(order.ID),
+			"paymentId":   cart.UUIDString(res.payment.ID),
+			"tenantId":    cart.UUIDString(order.TenantID),
+			"status":      string(dbgen.PaymentStatusPAID),
+			"orderStatus": string(order.Status),
+		}
+		if order.UserID.Valid {
+			payload["userId"] = cart.UUIDString(order.UserID)
+		}
+		h.Events.EmitLogged(ctx, events.TopicPaymentLate, order.ID, payload)
+		return
 	}
 	payload := map[string]any{
-		"orderId":     orderID,
-		"paymentId":   paymentID,
-		"amount":      amount,
-		"orderStatus": string(res.order.Status),
-		"reason":      res.refundReason,
+		"orderId":   cart.UUIDString(order.ID),
+		"paymentId": cart.UUIDString(res.payment.ID),
+		"tenantId":  cart.UUIDString(order.TenantID),
+		"status":    string(res.newStatus),
 	}
-	if _, err := h.Events.Emit(ctx, events.TopicPaymentRefundNeeded, res.order.ID, payload); err != nil {
-		h.logError(err, orderID, paymentID, refundNeededEmitErrLogMessage)
+	if order.UserID.Valid {
+		payload["userId"] = cart.UUIDString(order.UserID)
+		if user, err := h.Q.GetUserByID(ctx, order.UserID); err == nil && user.Email != "" {
+			payload["email"] = user.Email
+		}
+	}
+	var topics []string
+	switch res.newStatus {
+	case dbgen.PaymentStatusPAID:
+		if res.settled {
+			topics = append(topics, events.TopicOrderPaid)
+		}
+	case dbgen.PaymentStatusFAILED:
+		topics = append(topics, events.TopicPaymentFailed)
+	case dbgen.PaymentStatusEXPIRED:
+		topics = append(topics, events.TopicPaymentExpired)
+	}
+	if res.orderCanceled {
+		topics = append(topics, events.TopicOrderCanceled)
+	}
+	for _, topic := range topics {
+		// EmitLogged runs detached from client cancellation and leaves a failed
+		// fan-out to the outbox relay.
+		h.Events.EmitLogged(ctx, topic, order.ID, payload)
 	}
 }
 
-func (h Webhook) logError(err error, orderID, paymentID, msg string) {
-	if h.Logger == nil {
-		return
+// paymentTransitionAllowed decides whether a callback changes the payment.
+// PAID is applied unless the payment is already PAID, PARTIALLY_REFUNDED or
+// REFUNDED (so a late payment after the worker expired the intent is still
+// recorded); FAILED and EXPIRED only replace PENDING; PENDING and the refund
+// statuses never overwrite anything (applyCallback records refund
+// notifications as events only; the admin refund flow owns refund state).
+func paymentTransitionAllowed(current, next dbgen.PaymentStatus) bool {
+	switch next {
+	case dbgen.PaymentStatusPAID:
+		return current != dbgen.PaymentStatusPAID && current != dbgen.PaymentStatusREFUNDED &&
+			current != dbgen.PaymentStatusPARTIALLYREFUNDED
+	case dbgen.PaymentStatusFAILED, dbgen.PaymentStatusEXPIRED:
+		return current == dbgen.PaymentStatusPENDING
+	default:
+		return false
 	}
-	ev := h.Logger.Error().Err(err).Str("orderId", orderID)
-	if paymentID != "" {
-		ev = ev.Str("paymentId", paymentID)
+}
+
+func (h Webhook) logger() *zerolog.Logger {
+	if h.Logger != nil {
+		return h.Logger
 	}
-	ev.Msg(msg)
+	nop := zerolog.Nop()
+	return &nop
 }
 
 func (h Webhook) invalidateProductCache(ctx context.Context, slug string) {
@@ -673,7 +543,15 @@ func normaliseWebhookStatus(status string) dbgen.PaymentStatus {
 		return dbgen.PaymentStatusEXPIRED
 	case "REFUNDED", "REFUND":
 		return dbgen.PaymentStatusREFUNDED
+	case "PARTIALLY_REFUNDED", "PARTIAL_REFUND":
+		return dbgen.PaymentStatusPARTIALLYREFUNDED
 	default:
 		return dbgen.PaymentStatusPENDING
 	}
+}
+
+// isRefundWebhookStatus reports whether a normalised webhook status is a refund
+// notification, which is recorded as a payment event without changing the payment.
+func isRefundWebhookStatus(s dbgen.PaymentStatus) bool {
+	return s == dbgen.PaymentStatusREFUNDED || s == dbgen.PaymentStatusPARTIALLYREFUNDED
 }

@@ -1,6 +1,7 @@
 package shipping_test
 
 import (
+	"context"
 	"testing"
 
 	"github.com/google/uuid"
@@ -13,7 +14,7 @@ import (
 func TestNotifyOnDelivered(t *testing.T) {
 	t.Parallel()
 
-	ctx := tenantCtx()
+	ctx := context.Background()
 	orderID := uuid.New()
 	userID := uuid.New()
 
@@ -27,7 +28,7 @@ func TestNotifyOnDelivered(t *testing.T) {
 		NotifyOnDelivered: true,
 	}
 
-	_, err := svc.Create(ctx, toPGUUID(orderID), "jne", "TRACK123")
+	_, err := svc.Create(ctx, testTenantID, toPGUUID(orderID), "jne", "TRACK123")
 	require.NoError(t, err)
 
 	_, _, err = svc.AppendEvent(ctx, toPGUUID(orderID), dbgen.ShipmentStatusSHIPPED, nil, nil, nil, []byte(`{}`))
