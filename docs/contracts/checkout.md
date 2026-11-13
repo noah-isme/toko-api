@@ -1,6 +1,6 @@
 # Checkout Endpoints
 
-> **Last Updated:** 2026-10-25
+> **Last Updated:** 2026-11-13
 
 ## 4.1 Create Order (Checkout)
 
@@ -26,10 +26,12 @@ Authorization: Bearer <token>
 |-------|------|----------|-------------|
 | `cartId` | string (uuid) | Yes | ID of the cart to check out |
 | `shippingAddressId` | string (uuid) | Yes | ID of the user's saved shipping address. Must belong to the authenticated user. |
-| `shippingService` | string | Yes | Shipping service code (e.g. `jne-reg`). Passed through from the shipping quote. |
-| `shippingCost` | integer | Yes | Shipping cost in IDR (smallest currency unit). Must be ≥ 0. |
+| `shippingService` | string | Yes | Shipping service id `<courier>-<service>` (e.g. `jne-reg`), built from the shipping quote (`courier` + `service`). The server prices it; an id without a courier prefix or with an unknown courier or service is `400 SHIPPING_SERVICE_INVALID`. |
+| `shippingCost` | integer | No | The cost in IDR the shopper was shown (the *expected* cost). It is never charged: the server quotes the rate again from the address city and `shippingService` and charges that. If sent and different, the request fails with `409 SHIPPING_COST_CHANGED`. Omit it to accept the server rate. |
 | `paymentMethod` | string (enum) | Yes | One of the payment methods listed below. |
 | `notes` | string | No | Optional order notes (max 500 chars). |
+
+**Shipping pricing.** The destination is the stored address row's `city` (an empty city is `400 BAD_REQUEST`), the package weight is a server setting, and rates come from the same quoter (15-minute cache) as `POST /carts/{id}/quote/shipping`, so a rate the shopper was quoted is the rate checkout charges. The order's `shipping_option` JSON is stored as `{courier, service, etd, cost}`, where `service` is the provider's value (e.g. `REG`, not `jne-reg`) and `cost` is the quoted price. A provider failure is `502 SHIPPING_UNAVAILABLE`; there is no fallback to the client's value. If no shipping provider is configured the API answers `503 UNAVAILABLE`.
 
 **Response:** `201 Created`
 ```json
@@ -111,14 +113,23 @@ Status values are returned in **lowercase** (e.g. `pending_payment`, not `PENDIN
 |------|------|-------------|
 | 400 | `BAD_REQUEST` | Missing or invalid field (cartId, shippingAddressId, shippingService, paymentMethod) |
 | 400 | `BAD_REQUEST` | `paymentMethod` is not in the allowed enum |
-| 400 | `BAD_REQUEST` | `shippingCost` is negative |
+| 400 | `SHIPPING_SERVICE_INVALID` | `shippingService` has no courier prefix, or the courier or service is unknown (`details: {shippingService}`) |
+| 400 | `BAD_REQUEST` | The shipping address has an empty city |
 | 400 | `BAD_REQUEST` | `cartId` or `shippingAddressId` is not a valid UUID |
 | 401 | `UNAUTHORIZED` | Missing or invalid auth token |
 | 409 | `PRODUCT_UNAVAILABLE` | A cart line's product is no longer published (`details: {productId, slug}`) |
 | 409 | `CONFLICT` | Lost a row-lock race (deadlock, lock timeout, serialization failure) with another checkout or an admin catalog write; nothing was committed, retry (`details: {retryable: true}`) |
+| 409 | `SHIPPING_COST_CHANGED` | `shippingCost` was sent and differs from the server's quote; nothing was ordered. `details: {expected, actual}`: `expected` is the value the client sent, `actual` the server rate. Re-quote and show the new price. Negative values are refused the same way. |
+| 409 | `ORDER_TOTAL_NOT_PAYABLE` | The computed total is 0 or less (for example a voucher covering everything); no order is written (`details: {total}`) |
+| 502 | `SHIPPING_UNAVAILABLE` | The shipping provider failed; retry (`details: {retryable: true}`) |
+| 503 | `UNAVAILABLE` | No shipping provider is configured |
 | 500 | `INTERNAL` | `shippingAddressId` does not exist or belongs to another user |
 | 500 | `INTERNAL` | Cart is empty or does not belong to the user |
 | 500 | `INTERNAL` | Tenant context missing |
+
+### Checkout draft
+
+`POST /api/v1/checkout/draft` takes the same body and returns the totals the order would get. Shipping is quoted on the server exactly as above, but `shippingCost` is ignored (the draft never answers `SHIPPING_COST_CHANGED`), so it always returns the current rate. `data.shippingOption` is `{id, courier, service, etd, cost}`: `id` echoes the request's `shippingService`, `service` is the quoted provider service (e.g. `REG`), and `cost` is the server rate (also `data.totals.shipping`). A total of 0 or less is returned as is; `POST /checkout` then refuses it with `ORDER_TOTAL_NOT_PAYABLE`. Errors: `400 SHIPPING_SERVICE_INVALID`, `400 BAD_REQUEST` (empty address city), `502 SHIPPING_UNAVAILABLE`, `503 UNAVAILABLE`.
 
 ### Idempotency-Key
 

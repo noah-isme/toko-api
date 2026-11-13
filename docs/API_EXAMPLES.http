@@ -158,8 +158,7 @@ Content-Type: application/json
 
 {
   "destination": "Jakarta Selatan",
-  "courier": "jne",
-  "weightGram": 1000
+  "courier": "jne"
 }
 
 ### Get Tax Quote
@@ -235,6 +234,10 @@ Content-Type: application/json
   "paymentMethod": "bank_transfer",
   "notes": "Please call before delivery"
 }
+# shippingCost is optional: the cost the shopper was shown. The server quotes
+# the rate itself; a different value is 409 SHIPPING_COST_CHANGED
+# ({expected, actual}). Other errors: 400 SHIPPING_SERVICE_INVALID,
+# 409 ORDER_TOTAL_NOT_PAYABLE, 502 SHIPPING_UNAVAILABLE (retryable).
 
 ### List User Orders
 GET {{baseUrl}}/api/v1/orders?page=1&limit=20

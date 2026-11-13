@@ -196,10 +196,17 @@ Content-Type: application/json
 ```json
 {
   "destination": "Jakarta Selatan",
-  "courier": "jne",
-  "weightGram": 500
+  "courier": "jne"
 }
 ```
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `destination` | string | Yes | Destination city. |
+| `courier` | string | Yes | One of the supported couriers below. There is no default: an empty or unsupported courier is `400 BAD_REQUEST` (it no longer falls back to `jne`). |
+| `weightGram` | integer | No | **Deprecated and ignored.** The package weight is a server setting, so the quote matches what checkout charges. |
+
+Rates come from the same server-side quoter (15-minute cache) that `POST /checkout` and `POST /checkout/draft` use. To check out, send `shippingService` = `<courier>-<service>` lower-cased (for example `jne` + `REG` = `jne-reg`); the cost of that service is what checkout charges.
 
 **Response:** `200 OK`
 ```json
@@ -222,6 +229,8 @@ Content-Type: application/json
   ]
 }
 ```
+
+**Errors:** `400 BAD_REQUEST` (missing destination, empty or unsupported courier, invalid cart id), `404 NOT_FOUND` (cart), `502 SHIPPING_ERROR` (provider failure), `503 UNAVAILABLE` (no shipping provider configured).
 
 **Supported Couriers:**
 - `jne` - JNE
