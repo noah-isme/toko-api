@@ -57,7 +57,10 @@ type Config struct {
 	ShippingTrackReplayTTL     time.Duration
 	ShippingProvider           string
 	ShippingCallbackBaseURL    string
-	ShippingWebhookSecret      string // X-Webhook-Secret for courier webhooks; unset = accepted only in development
+	ShippingWebhookSecret      string        // X-Webhook-Secret for courier webhooks; unset = accepted only in development
+	ShippingDefaultWeightGram  int           // SHIPPING_DEFAULT_WEIGHT_GRAM, default 1000
+	ShippingCouriers           []string      // SHIPPING_COURIERS, default "jne"
+	ShippingQuoteCacheTTL      time.Duration // SHIPPING_QUOTE_CACHE_TTL, default 15m; 0 disables
 	NotifyOnShipped            bool
 	NotifyOnOutForDelivery     bool
 	NotifyOnDelivered          bool
@@ -315,6 +318,15 @@ func Load() (*Config, error) {
 		OutboxRelayMinAge:           time.Duration(parsePositiveIntAllowZero(k.String("OUTBOX_RELAY_MIN_AGE_SEC"), 30)) * time.Second,
 		OutboxRelayMaxAge:           time.Duration(parsePositiveIntAllowZero(k.String("OUTBOX_RELAY_MAX_AGE_SEC"), 86400)) * time.Second,
 		OutboxRelayMaxAttempts:      parsePositiveIntAllowZero(k.String("OUTBOX_RELAY_MAX_ATTEMPTS"), 10),
+
+		// Server-side shipping quotes (shipping.Quoter), shared by the quote
+		// endpoint, the checkout draft and the checkout. The client's
+		// weightGram is ignored; every quote uses SHIPPING_DEFAULT_WEIGHT_GRAM.
+		// SHIPPING_COURIERS is the comma-separated courier allow-list.
+		// SHIPPING_QUOTE_CACHE_TTL is a Go duration ("0" disables the cache).
+		ShippingDefaultWeightGram: parsePositiveInt(k.String("SHIPPING_DEFAULT_WEIGHT_GRAM"), 1000),
+		ShippingCouriers:          parseCouriers(k.String("SHIPPING_COURIERS")),
+		ShippingQuoteCacheTTL:     parseDuration(k.String("SHIPPING_QUOTE_CACHE_TTL"), "15m"),
 	}
 	cfg.ShippingProvider = resolveShippingProvider(cfg.AppEnv, cfg.ShippingProvider, cfg.RajaOngkirAPIKey)
 	cfg.JobsConfig = loadJobsConfig(k)
@@ -718,6 +730,18 @@ func parseTopicToggles(k *koanf.Koanf, prefix string, fallback bool) map[string]
 		toggles[topic] = parseBoolWithDefault(k.String(key), fallback)
 	}
 	return toggles
+}
+
+// parseCouriers lower-cases a comma-separated courier list; empty means "jne".
+func parseCouriers(value string) []string {
+	var out []string
+	for _, c := range splitAndTrim(value) {
+		out = append(out, strings.ToLower(c))
+	}
+	if len(out) == 0 {
+		return []string{"jne"}
+	}
+	return out
 }
 
 func valueOrDefault(value, fallback string) string {

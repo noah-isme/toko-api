@@ -22,12 +22,11 @@ import (
 
 // Handler wires cart services to HTTP.
 type Handler struct {
-	Q              *dbgen.Queries
-	Svc            *Service
-	ShippingClient shipping.Client
-	ShippingOrigin string
-	TaxBps         int
-	Currency       string
+	Q        *dbgen.Queries
+	Svc      *Service
+	Quoter   *shipping.Quoter // server-side shipping quotes, shared with checkout
+	TaxBps   int
+	Currency string
 }
 
 // Create creates or returns a guest cart identifier.
@@ -303,9 +302,12 @@ func (h *Handler) RemoveVoucher(w http.ResponseWriter, r *http.Request) {
 	common.JSON(w, http.StatusOK, map[string]any{"data": map[string]any{"voucher": nil}})
 }
 
-// QuoteShipping returns shipping rates from the configured provider.
+// QuoteShipping returns shipping rates from the configured provider through
+// the shared Quoter. The courier must be allow-listed; the body's weightGram
+// is accepted for compatibility but ignored: the Quoter uses the server's
+// default weight, so the quote matches what checkout charges.
 func (h *Handler) QuoteShipping(w http.ResponseWriter, r *http.Request) {
-	if h.ShippingClient == nil {
+	if h.Quoter == nil || h.Quoter.Client == nil {
 		common.JSONError(w, http.StatusServiceUnavailable, "UNAVAILABLE", "shipping provider not configured", nil)
 		return
 	}
@@ -313,18 +315,20 @@ func (h *Handler) QuoteShipping(w http.ResponseWriter, r *http.Request) {
 	var payload struct {
 		Destination string `json:"destination"`
 		Courier     string `json:"courier"`
-		WeightGram  int    `json:"weightGram"`
+		// WeightGram is deprecated and ignored.
+		WeightGram int `json:"weightGram"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 		common.JSONError(w, http.StatusBadRequest, "BAD_REQUEST", "invalid payload", nil)
 		return
 	}
-	if payload.Destination == "" {
+	if strings.TrimSpace(payload.Destination) == "" {
 		common.JSONError(w, http.StatusBadRequest, "BAD_REQUEST", "destination is required", nil)
 		return
 	}
-	if payload.WeightGram <= 0 {
-		payload.WeightGram = 1000
+	if !h.Quoter.AllowsCourier(payload.Courier) {
+		common.JSONError(w, http.StatusBadRequest, "BAD_REQUEST", "courier is not supported", nil)
+		return
 	}
 	cID, err := toUUID(cartID)
 	if err != nil {
@@ -346,13 +350,14 @@ func (h *Handler) QuoteShipping(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	rates, err := h.ShippingClient.Rates(r.Context(), shipping.RateReq{
-		Origin:      h.ShippingOrigin,
-		Destination: payload.Destination,
-		WeightGram:  payload.WeightGram,
-		Courier:     payload.Courier,
-	})
+	tenantID, _ := tenant.FromContext(r.Context())
+	rates, err := h.Quoter.Rates(r.Context(), tenantID, payload.Destination, payload.Courier)
 	if err != nil {
+		var invalid *shipping.InvalidServiceError
+		if errors.As(err, &invalid) {
+			common.JSONError(w, http.StatusBadRequest, "BAD_REQUEST", "courier is not supported", nil)
+			return
+		}
 		common.JSONError(w, http.StatusBadGateway, "SHIPPING_ERROR", "failed to fetch rates", nil)
 		return
 	}

@@ -374,3 +374,51 @@ func TestLoadLockTTLFallsBackWhenZero(t *testing.T) {
 		t.Fatalf("LockTTL = %s, want 10s", cfg.LockTTL)
 	}
 }
+
+func TestLoadShippingQuoteDefaults(t *testing.T) {
+	t.Setenv("APP_ENV", "development")
+	t.Setenv("DATABASE_URL", "postgres://user:pass@localhost:5432/toko")
+	t.Setenv("REDIS_URL", "redis://localhost:6379")
+	t.Setenv("JWT_SECRET", "development-secret")
+	t.Setenv("SHIPPING_DEFAULT_WEIGHT_GRAM", "")
+	t.Setenv("SHIPPING_COURIERS", "")
+	t.Setenv("SHIPPING_QUOTE_CACHE_TTL", "")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.ShippingDefaultWeightGram != 1000 {
+		t.Errorf("ShippingDefaultWeightGram = %d, want 1000", cfg.ShippingDefaultWeightGram)
+	}
+	if len(cfg.ShippingCouriers) != 1 || cfg.ShippingCouriers[0] != "jne" {
+		t.Errorf("ShippingCouriers = %v, want [jne]", cfg.ShippingCouriers)
+	}
+	if cfg.ShippingQuoteCacheTTL != 15*time.Minute {
+		t.Errorf("ShippingQuoteCacheTTL = %v, want 15m", cfg.ShippingQuoteCacheTTL)
+	}
+}
+
+func TestLoadShippingQuoteOverrides(t *testing.T) {
+	t.Setenv("APP_ENV", "development")
+	t.Setenv("DATABASE_URL", "postgres://user:pass@localhost:5432/toko")
+	t.Setenv("REDIS_URL", "redis://localhost:6379")
+	t.Setenv("JWT_SECRET", "development-secret")
+	t.Setenv("SHIPPING_DEFAULT_WEIGHT_GRAM", "2500")
+	t.Setenv("SHIPPING_COURIERS", " JNE, sicepat ,")
+	t.Setenv("SHIPPING_QUOTE_CACHE_TTL", "0")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.ShippingDefaultWeightGram != 2500 {
+		t.Errorf("ShippingDefaultWeightGram = %d, want 2500", cfg.ShippingDefaultWeightGram)
+	}
+	if len(cfg.ShippingCouriers) != 2 || cfg.ShippingCouriers[0] != "jne" || cfg.ShippingCouriers[1] != "sicepat" {
+		t.Errorf("ShippingCouriers = %v, want [jne sicepat]", cfg.ShippingCouriers)
+	}
+	if cfg.ShippingQuoteCacheTTL != 0 {
+		t.Errorf("ShippingQuoteCacheTTL = %v, want 0 (disabled)", cfg.ShippingQuoteCacheTTL)
+	}
+}

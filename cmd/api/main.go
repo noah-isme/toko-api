@@ -307,13 +307,22 @@ func main() {
 	voucherSvc := &voucher.Service{Q: queries, DefaultPerUserLimit: cfg.VoucherPerUserLimit}
 	voucherHandler := &voucher.Handler{Q: queries, Svc: voucherSvc, Pool: pool, DefaultPriority: cfg.VoucherDefaultPriority, CatalogCache: catalogCache, Analytics: nil}
 	campaignHandler := &campaign.Handler{Pool: pool}
+	// One Quoter prices shipping for the quote endpoint, the checkout draft
+	// and the checkout; its client is chosen with the shipping provider below.
+	shippingQuoter := &shipping.Quoter{
+		Client:            shipping.MockClient{},
+		Origin:            cfg.ShippingOriginCode,
+		DefaultWeightGram: cfg.ShippingDefaultWeightGram,
+		Couriers:          cfg.ShippingCouriers,
+		Cache:             redisClient,
+		CacheTTL:          cfg.ShippingQuoteCacheTTL,
+	}
 	cartHandler := &cart.Handler{
-		Q:              queries,
-		Svc:            cartSvc,
-		ShippingClient: shipping.MockClient{},
-		ShippingOrigin: cfg.ShippingOriginCode,
-		TaxBps:         cfg.PricingTaxRateBPS,
-		Currency:       cfg.CurrencyCode,
+		Q:        queries,
+		Svc:      cartSvc,
+		Quoter:   shippingQuoter,
+		TaxBps:   cfg.PricingTaxRateBPS,
+		Currency: cfg.CurrencyCode,
 	}
 
 	notifyStore := notify.NewStore(queries)
@@ -486,9 +495,9 @@ func main() {
 	}
 	switch cfg.ShippingProvider {
 	case "rajaongkir", "":
-		cartHandler.ShippingClient = shipping.RajaOngkirClient{APIKey: cfg.RajaOngkirAPIKey, BaseURL: cfg.RajaOngkirBaseURL}
+		shippingQuoter.Client = shipping.RajaOngkirClient{APIKey: cfg.RajaOngkirAPIKey, BaseURL: cfg.RajaOngkirBaseURL}
 	case "rajaongkir-mock", "mock":
-		cartHandler.ShippingClient = shipping.MockClient{}
+		shippingQuoter.Client = shipping.MockClient{}
 	}
 
 	providers := map[string]payment.Provider{
