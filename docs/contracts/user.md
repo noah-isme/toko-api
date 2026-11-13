@@ -150,8 +150,19 @@ Authorization: Bearer <token>
 }
 ```
 
+**Partial update semantics:**
+
+- Only fields present in the body change. Absent fields keep their stored values, including `isDefault`
+  (so `{"isDefault": true}` alone never touches the name, phone, city or address lines). `{}` is a no-op.
+- `isDefault: true` clears the default flag on the user's other addresses. `isDefault: false` un-defaults
+  this address. `isDefault: null` returns `400`.
+- Required fields (`receiverName`, `phone`, `city`, `postalCode`, `addressLine1`) cannot be emptied: an explicit
+  `""`, blank or `null` returns `400 VALIDATION_ERROR` (e.g. `city is required`) and nothing is written.
+- Optional fields (`label`, `country`, `province`, `addressLine2`) can be cleared with `""` or `null`.
+- Values are trimmed. A non-string value for a string field returns `400 BAD_REQUEST`.
+
 **Response:** `200 OK`
-Returns updated address object
+Returns updated address object (the full merged row)
 
 ---
 

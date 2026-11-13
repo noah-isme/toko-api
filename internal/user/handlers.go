@@ -92,12 +92,14 @@ func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
 		common.JSONError(w, http.StatusBadRequest, "BAD_REQUEST", "address id is required", nil)
 		return
 	}
-	var req addressRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	// PATCH is a partial update: decode into presence-aware fields so absent
+	// keys keep their stored values.
+	var patch AddressPatch
+	if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
 		common.JSONError(w, http.StatusBadRequest, "BAD_REQUEST", "invalid request payload", nil)
 		return
 	}
-	address, err := h.Service.Update(r.Context(), userID, addressID, toInput(req))
+	address, err := h.Service.Update(r.Context(), userID, addressID, patch)
 	if err != nil {
 		h.writeError(w, err)
 		return

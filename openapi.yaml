@@ -413,7 +413,18 @@ paths:
           type: string
           format: uuid
     patch:
-      summary: Update an address
+      summary: Partially update an address
+      description: |
+        True partial update: only the fields present in the body change, and
+        absent fields keep their stored values (including `isDefault`). An
+        empty body is a no-op. Setting `isDefault: true` clears the default flag
+        on the user's other addresses.
+
+        `receiverName`, `phone`, `city`, `postalCode` and `addressLine1` cannot
+        be emptied: an explicit empty, blank or null value returns 400 and
+        nothing is written. `label`, `country`, `province` and `addressLine2`
+        can be cleared with an empty string or null. `isDefault` must be a
+        boolean when present (null returns 400).
       security:
         - bearerAuth: []
       requestBody:
@@ -421,7 +432,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/AddressRequest'
+              $ref: '#/components/schemas/AddressPatchRequest'
       responses:
         '200':
           description: Updated address
@@ -432,6 +443,12 @@ paths:
                 properties:
                   data:
                     $ref: '#/components/schemas/Address'
+        '400':
+          description: Invalid payload, or an explicit empty value for a required field
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
         '404':
           description: Address not found
           content:
@@ -6957,6 +6974,46 @@ components:
           type: string
         isDefault:
           type: boolean
+    AddressPatchRequest:
+      type: object
+      description: |
+        Partial update body. Every property is optional; absent properties keep
+        their stored value. Same camelCase keys as AddressRequest.
+      properties:
+        label:
+          type: string
+          nullable: true
+          description: Empty string or null clears it.
+        receiverName:
+          type: string
+          description: Must not be empty when present.
+        phone:
+          type: string
+          description: Must not be empty when present.
+        country:
+          type: string
+          nullable: true
+          description: Empty string or null clears it.
+        province:
+          type: string
+          nullable: true
+          description: Empty string or null clears it.
+        city:
+          type: string
+          description: Must not be empty when present.
+        postalCode:
+          type: string
+          description: Must not be empty when present.
+        addressLine1:
+          type: string
+          description: Must not be empty when present.
+        addressLine2:
+          type: string
+          nullable: true
+          description: Empty string or null clears it.
+        isDefault:
+          type: boolean
+          description: Absent keeps the current flag.
     ApiError:
       type: object
       required: [error]
