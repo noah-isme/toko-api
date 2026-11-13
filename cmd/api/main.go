@@ -547,6 +547,7 @@ func main() {
 		Pool:                    pool,
 		CartSvc:                 cartSvc,
 		PaymentSvc:              paymentSvc,
+		Shipping:                shippingQuoter,
 		TaxBps:                  cfg.PricingTaxRateBPS,
 		Currency:                cfg.CurrencyCode,
 		Events:                  bus,

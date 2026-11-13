@@ -14,6 +14,7 @@ import (
 	"github.com/noah-isme/backend-toko/internal/checkout"
 	dbgen "github.com/noah-isme/backend-toko/internal/db/gen"
 	"github.com/noah-isme/backend-toko/internal/events"
+	"github.com/noah-isme/backend-toko/internal/shipping"
 	"github.com/noah-isme/backend-toko/internal/tenant"
 	fx "github.com/noah-isme/backend-toko/internal/testutil/pgfixture"
 )
@@ -355,7 +356,7 @@ func TestCheckoutExpiryIntegration_ConcurrentCheckoutAndExpiry(t *testing.T) {
 	d := fx.Open(t)
 	ten := d.Tenant()
 	ctx := tenant.WithTenant(context.Background(), fx.UUIDString(ten))
-	svc := &checkout.Service{Q: d.Q, Pool: d.Pool, Currency: "IDR"}
+	svc := &checkout.Service{Q: d.Q, Pool: d.Pool, Shipping: shipping.NewTestQuoter(), Currency: "IDR"}
 	job := newExpiryJob(d, ten)
 
 	const rounds = 15
