@@ -19,10 +19,19 @@ jobs:
 
   integration:
     # Runs the integration-tagged tests (DB and Redis backed) that the plain
-    # `go test` in the build job skips.
+    # `go test` in the build job skips, plus the larger group of Postgres tests
+    # that read TEST_DATABASE_URL and skip when it is unset (pgfixture users and
+    # about twenty files that read the variable themselves).
+    #
+    # Build tags: internal/loyalty/service_integration_test.go has no
+    # `integration` build tag (nor do the other TEST_DATABASE_URL files,
+    # including the three root *_migration(s)_lock_test.go files), so they also
+    # run under plain `go test ./...` / `make test` whenever TEST_DATABASE_URL is
+    # set. The build job does not set it, so there they skip.
     runs-on: ubuntu-latest
     env:
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/toko?sslmode=disable
+      TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/toko?sslmode=disable
       REDIS_URL: redis://localhost:6379
       JWT_SECRET: ci
     services:
@@ -54,7 +63,20 @@ jobs:
           go-version-file: go.mod
       - run: go run ./cmd/migrate up
       - run: go vet -tags integration ./...
-      - run: go test -tags integration ./... -count=1
+      # -p 1: every DB-backed package shares this one database, and packages
+      # running in parallel interfere (the step-0 triage saw
+      # internal/jobs TestCheckoutExpiryIntegration_ConcurrentCheckoutAndExpiry
+      # fail with a duplicate order_number: checkout numbers orders from a
+      # global per-day count, which other packages change by inserting and
+      # deleting orders). Sequential packages pass on a fresh database.
+      #
+      # The root *_migration(s)_lock_test.go files stay in this run: they apply
+      # migration files only to tables in throwaway probe schemas (CREATE SCHEMA
+      # mig_..., search_path = probe, public; DROP SCHEMA ... CASCADE on
+      # cleanup) and never touch schema_migrations; a schema dump of the shared
+      # database is unchanged after they run. -p 1 applies to the whole module
+      # rather than a package list, so new DB-backed packages are covered.
+      - run: go test -tags integration ./... -count=1 -p 1
 
   image:
     # The Dockerfile is the deploy path; nothing else here exercises it, which is
