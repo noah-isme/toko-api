@@ -52,7 +52,9 @@ func Open(t testing.TB) *DB {
 			`DELETE FROM domain_events WHERE aggregate_id IN (SELECT id FROM orders WHERE tenant_id = ANY($1::uuid[]))`,
 			`DELETE FROM domain_events WHERE aggregate_id IN (SELECT s.id FROM shipments s WHERE s.tenant_id = ANY($1::uuid[]))`,
 			`DELETE FROM notifications WHERE tenant_id = ANY($1::uuid[])`,
+			`DELETE FROM voucher_usages WHERE voucher_id IN (SELECT id FROM vouchers WHERE tenant_id = ANY($1::uuid[])) OR order_id IN (SELECT id FROM orders WHERE tenant_id = ANY($1::uuid[]))`,
 			`DELETE FROM orders WHERE tenant_id = ANY($1::uuid[])`,
+			`DELETE FROM vouchers WHERE tenant_id = ANY($1::uuid[])`,
 			`DELETE FROM carts WHERE tenant_id = ANY($1::uuid[])`,
 			`DELETE FROM flash_sale_campaigns WHERE tenant_id = ANY($1::uuid[])`,
 			`DELETE FROM products WHERE tenant_id = ANY($1::uuid[])`,
@@ -63,8 +65,17 @@ func Open(t testing.TB) *DB {
 				t.Errorf("cleanup %q: %v", stmt, err)
 			}
 		}
-		if _, err := pool.Exec(cctx, `DELETE FROM users WHERE id = ANY($1::uuid[])`, d.users); err != nil {
-			t.Errorf("cleanup users: %v", err)
+		// Loyalty rows are keyed by user (the tables have no tenant_id), so they
+		// are deleted by the fixture's users. Loyalty rewards are global: tests
+		// that create them use unique names and delete them by id.
+		for _, stmt := range []string{
+			`DELETE FROM loyalty_transactions WHERE user_id = ANY($1::uuid[])`,
+			`DELETE FROM loyalty_profiles WHERE user_id = ANY($1::uuid[])`,
+			`DELETE FROM users WHERE id = ANY($1::uuid[])`,
+		} {
+			if _, err := pool.Exec(cctx, stmt, d.users); err != nil {
+				t.Errorf("cleanup %q: %v", stmt, err)
+			}
 		}
 		pool.Close()
 	})

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -12,7 +13,12 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/rs/zerolog"
 
+	"github.com/noah-isme/backend-toko/internal/common"
 	dbgen "github.com/noah-isme/backend-toko/internal/db/gen"
+	"github.com/noah-isme/backend-toko/internal/pricing"
+	"github.com/noah-isme/backend-toko/internal/shipping"
+	"github.com/noah-isme/backend-toko/internal/tenant"
+	fx "github.com/noah-isme/backend-toko/internal/testutil/pgfixture"
 )
 
 func TestInputMatchesContract(t *testing.T) {
@@ -30,14 +36,30 @@ func TestInputMatchesContract(t *testing.T) {
 	if in.ShippingService != "jne-reg" {
 		t.Errorf("shippingService = %q, want jne-reg", in.ShippingService)
 	}
-	if in.ShippingCost != 15000 {
-		t.Errorf("shippingCost = %d, want 15000", in.ShippingCost)
+	if in.ShippingCost == nil || *in.ShippingCost != 15000 {
+		t.Errorf("shippingCost = %v, want 15000", in.ShippingCost)
 	}
 	if in.PaymentMethod != "bank_transfer" {
 		t.Errorf("paymentMethod = %q, want bank_transfer", in.PaymentMethod)
 	}
 	if in.Notes == nil || *in.Notes != "Please call before delivery" {
 		t.Errorf("notes = %v, want non-nil string", in.Notes)
+	}
+}
+
+func TestInputShippingCostIsOptional(t *testing.T) {
+	var in Input
+	if err := json.Unmarshal([]byte(`{"cartId":"c","shippingAddressId":"a","shippingService":"jne-reg","paymentMethod":"bank_transfer"}`), &in); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if in.ShippingCost != nil {
+		t.Fatalf("shippingCost = %v, want nil when omitted", *in.ShippingCost)
+	}
+	if err := json.Unmarshal([]byte(`{"shippingCost":0}`), &in); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if in.ShippingCost == nil || *in.ShippingCost != 0 {
+		t.Fatalf("shippingCost = %v, want explicit 0", in.ShippingCost)
 	}
 }
 
@@ -215,4 +237,256 @@ func TestAttachPaymentIntent(t *testing.T) {
 			t.Errorf("out = %+v, want empty payment fields", out)
 		}
 	})
+}
+
+// fakeShippingClient is the provider behind the checkout's Quoter in these
+// tests: REG 15000 / YES 30000 unless rates or err are set.
+type fakeShippingClient struct {
+	rates []shipping.Rate
+	err   error
+	calls int
+}
+
+func (f *fakeShippingClient) Rates(_ context.Context, r shipping.RateReq) ([]shipping.Rate, error) {
+	f.calls++
+	if f.err != nil {
+		return nil, f.err
+	}
+	if f.rates != nil {
+		return f.rates, nil
+	}
+	return []shipping.Rate{
+		{Service: "REG", Price: 15000, ETD: "2-3", Courier: r.Courier},
+		{Service: "YES", Price: 30000, ETD: "1", Courier: r.Courier},
+	}, nil
+}
+
+func quoterWith(client shipping.Client) *shipping.Quoter {
+	return &shipping.Quoter{Client: client, DefaultWeightGram: 1000, Couriers: []string{"jne"}}
+}
+
+func int64Ptr(v int64) *int64 { return &v }
+
+// requireAppError checks err is an AppError with status and code and returns
+// its details map (nil when it has none).
+func requireAppError(t *testing.T, err error, status int, code string) map[string]any {
+	t.Helper()
+	var appErr *common.AppError
+	if !errors.As(err, &appErr) {
+		t.Fatalf("err = %v, want AppError %d %s", err, status, code)
+	}
+	if appErr.HTTPStatus != status || appErr.Code != code {
+		t.Fatalf("AppError = %d %s (%s), want %d %s", appErr.HTTPStatus, appErr.Code, appErr.Message, status, code)
+	}
+	m, _ := appErr.Details.(map[string]any)
+	return m
+}
+
+func TestQuoteShippingErrors(t *testing.T) {
+	ctx := context.Background()
+	in := func(service string, cost *int64) Input {
+		return Input{ShippingService: service, ShippingCost: cost}
+	}
+	t.Run("nil quoter is 503", func(t *testing.T) {
+		_, err := (&Service{}).quoteShipping(ctx, "t", "Jakarta", in("jne-reg", nil), true)
+		requireAppError(t, err, http.StatusServiceUnavailable, "UNAVAILABLE")
+	})
+	t.Run("id without courier prefix is 400", func(t *testing.T) {
+		svc := &Service{Shipping: quoterWith(&fakeShippingClient{})}
+		_, err := svc.quoteShipping(ctx, "t", "Jakarta", in("reg", nil), true)
+		requireAppError(t, err, http.StatusBadRequest, "SHIPPING_SERVICE_INVALID")
+	})
+	t.Run("unknown courier is 400", func(t *testing.T) {
+		client := &fakeShippingClient{}
+		svc := &Service{Shipping: quoterWith(client)}
+		_, err := svc.quoteShipping(ctx, "t", "Jakarta", in("tiki-reg", nil), true)
+		requireAppError(t, err, http.StatusBadRequest, "SHIPPING_SERVICE_INVALID")
+		if client.calls != 0 {
+			t.Fatalf("provider called %d times for an unknown courier", client.calls)
+		}
+	})
+	t.Run("unknown service is 400", func(t *testing.T) {
+		svc := &Service{Shipping: quoterWith(&fakeShippingClient{})}
+		_, err := svc.quoteShipping(ctx, "t", "Jakarta", in("jne-oke", nil), true)
+		requireAppError(t, err, http.StatusBadRequest, "SHIPPING_SERVICE_INVALID")
+	})
+	t.Run("provider error is retryable 502", func(t *testing.T) {
+		svc := &Service{Shipping: quoterWith(&fakeShippingClient{err: errors.New("rajaongkir down")})}
+		_, err := svc.quoteShipping(ctx, "t", "Jakarta", in("jne-reg", int64Ptr(15000)), true)
+		det := requireAppError(t, err, http.StatusBadGateway, "SHIPPING_UNAVAILABLE")
+		if det["retryable"] != true {
+			t.Fatalf("details = %v, want retryable true", det)
+		}
+	})
+	t.Run("differing cost is 409 with expected and actual", func(t *testing.T) {
+		svc := &Service{Shipping: quoterWith(&fakeShippingClient{})}
+		_, err := svc.quoteShipping(ctx, "t", "Jakarta", in("jne-reg", int64Ptr(0)), true)
+		det := requireAppError(t, err, http.StatusConflict, "SHIPPING_COST_CHANGED")
+		if det["expected"] != int64(0) || det["actual"] != int64(15000) {
+			t.Fatalf("details = %v, want expected 0 actual 15000", det)
+		}
+	})
+	t.Run("draft ignores a differing cost", func(t *testing.T) {
+		svc := &Service{Shipping: quoterWith(&fakeShippingClient{})}
+		rate, err := svc.quoteShipping(ctx, "t", "Jakarta", in("jne-reg", int64Ptr(1)), false)
+		if err != nil || rate.Price != 15000 {
+			t.Fatalf("rate = %+v, err = %v; want 15000", rate, err)
+		}
+	})
+	t.Run("matching or omitted cost uses the quote", func(t *testing.T) {
+		svc := &Service{Shipping: quoterWith(&fakeShippingClient{})}
+		for _, cost := range []*int64{nil, int64Ptr(30000)} {
+			rate, err := svc.quoteShipping(ctx, "t", "Jakarta", in("jne-yes", cost), true)
+			if err != nil || rate.Price != 30000 || rate.Service != "YES" || rate.Courier != "jne" || rate.ETD != "1" {
+				t.Fatalf("rate = %+v, err = %v; want jne YES 30000", rate, err)
+			}
+		}
+	})
+}
+
+// ---- Postgres-backed acceptance tests (skip unless TEST_DATABASE_URL is set) ----
+
+type checkoutEnv struct {
+	d       *fx.DB
+	ctx     context.Context
+	svc     *Service
+	client  *fakeShippingClient
+	tenant  pgtype.UUID
+	user    string
+	cart    string
+	address string
+	variant pgtype.UUID
+}
+
+// newCheckoutEnv seeds a cart of 2 x 10000 with a Jakarta address, and a
+// checkout whose Quoter prices REG at 15000 through a fake provider.
+func newCheckoutEnv(t *testing.T) *checkoutEnv {
+	t.Helper()
+	d := fx.Open(t)
+	ten := d.Tenant()
+	user, _ := d.User()
+	product, variant := d.Variant(ten, 10)
+	cartID, addrID := d.Cart(ten, user, fx.CartLine{ProductID: product, VariantID: variant, Title: "Shirt", Qty: 2})
+	client := &fakeShippingClient{}
+	return &checkoutEnv{
+		d:       d,
+		ctx:     tenant.WithTenant(context.Background(), fx.UUIDString(ten)),
+		svc:     &Service{Q: d.Q, Pool: d.Pool, Shipping: quoterWith(client), TaxBps: 1100, Currency: "IDR"},
+		client:  client,
+		tenant:  ten,
+		user:    fx.UUIDString(user),
+		cart:    fx.UUIDString(cartID),
+		address: fx.UUIDString(addrID),
+		variant: variant,
+	}
+}
+
+func (e *checkoutEnv) input(cost *int64) Input {
+	return Input{CartID: e.cart, ShippingAddressID: e.address, ShippingService: "jne-reg", ShippingCost: cost, PaymentMethod: "bank_transfer"}
+}
+
+func (e *checkoutEnv) requireNoOrder(t *testing.T) {
+	t.Helper()
+	if n := e.d.Int(`SELECT count(*) FROM orders WHERE tenant_id = $1`, e.tenant); n != 0 {
+		t.Fatalf("orders = %d, want 0", n)
+	}
+	if n := e.d.Int(`SELECT count(*) FROM inventory_reservations WHERE tenant_id = $1`, e.tenant); n != 0 {
+		t.Fatalf("inventory reservations = %d, want 0", n)
+	}
+	if got := e.d.Stock(e.variant); got != 10 {
+		t.Fatalf("stock = %d, want 10 (nothing reserved)", got)
+	}
+}
+
+func TestCreateRefusesTamperedShippingCost(t *testing.T) {
+	e := newCheckoutEnv(t)
+	_, err := e.svc.Create(e.ctx, &e.user, e.input(int64Ptr(0)))
+	det := requireAppError(t, err, http.StatusConflict, "SHIPPING_COST_CHANGED")
+	if det["expected"] != int64(0) || det["actual"] != int64(15000) {
+		t.Fatalf("details = %v", det)
+	}
+	e.requireNoOrder(t)
+}
+
+func TestCreatePricesShippingFromServerQuote(t *testing.T) {
+	e := newCheckoutEnv(t)
+	out, err := e.svc.Create(e.ctx, &e.user, e.input(nil))
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	want := pricing.Compute([]pricing.Item{{Qty: 2, UnitPrice: 10000}}, 0, 1100, 15000)
+	var shippingCost, total int64
+	var option []byte
+	if err := e.d.Pool.QueryRow(e.ctx, `SELECT pricing_shipping, pricing_total, shipping_option FROM orders WHERE id = $1`, out.OrderID).
+		Scan(&shippingCost, &total, &option); err != nil {
+		t.Fatalf("load order: %v", err)
+	}
+	if shippingCost != 15000 {
+		t.Fatalf("pricing_shipping = %d, want 15000", shippingCost)
+	}
+	if total != want.Total || out.Total != want.Total {
+		t.Fatalf("total = %d (response %d), want pricing.Compute total %d", total, out.Total, want.Total)
+	}
+	var opt map[string]any
+	if err := json.Unmarshal(option, &opt); err != nil {
+		t.Fatalf("decode shipping_option: %v", err)
+	}
+	if opt["courier"] != "jne" || opt["service"] != "REG" || opt["etd"] != "2-3" || opt["cost"] != float64(15000) {
+		t.Fatalf("shipping_option = %v, want courier jne, service REG, etd 2-3, cost 15000", opt)
+	}
+}
+
+func TestDraftTotalsEqualCreatedOrderTotals(t *testing.T) {
+	e := newCheckoutEnv(t)
+	draft, err := e.svc.CreateDraft(e.ctx, &e.user, e.input(nil))
+	if err != nil {
+		t.Fatalf("CreateDraft: %v", err)
+	}
+	if draft.ShippingOption.Cost != 15000 || draft.ShippingOption.ETD != "2-3" || draft.ShippingOption.Courier != "jne" || draft.ShippingOption.Service != "REG" {
+		t.Fatalf("draft shipping option = %+v, want the quoted jne REG 15000 2-3", draft.ShippingOption)
+	}
+	out, err := e.svc.Create(e.ctx, &e.user, e.input(int64Ptr(draft.ShippingOption.Cost)))
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	var got DraftTotals
+	if err := e.d.Pool.QueryRow(e.ctx, `SELECT pricing_subtotal, pricing_discount, pricing_tax, pricing_shipping, pricing_total FROM orders WHERE id = $1`, out.OrderID).
+		Scan(&got.Subtotal, &got.Discount, &got.Tax, &got.Shipping, &got.Total); err != nil {
+		t.Fatalf("load order: %v", err)
+	}
+	if got != draft.Totals {
+		t.Fatalf("order totals %+v != draft totals %+v", got, draft.Totals)
+	}
+}
+
+func TestCreateProviderErrorNeverCreatesOrder(t *testing.T) {
+	e := newCheckoutEnv(t)
+	e.client.err = errors.New("rajaongkir: status 500")
+	for _, cost := range []*int64{nil, int64Ptr(15000)} {
+		_, err := e.svc.Create(e.ctx, &e.user, e.input(cost))
+		requireAppError(t, err, http.StatusBadGateway, "SHIPPING_UNAVAILABLE")
+	}
+	_, err := e.svc.CreateDraft(e.ctx, &e.user, e.input(nil))
+	requireAppError(t, err, http.StatusBadGateway, "SHIPPING_UNAVAILABLE")
+	e.requireNoOrder(t)
+}
+
+func TestCreateRefusesZeroTotal(t *testing.T) {
+	e := newCheckoutEnv(t)
+	e.client.rates = []shipping.Rate{{Service: "REG", Price: 0, ETD: "2-3"}}
+	if _, err := e.d.Pool.Exec(e.ctx, `UPDATE cart_items SET unit_price = 0, subtotal = 0 WHERE cart_id = $1`, e.cart); err != nil {
+		t.Fatalf("zero cart prices: %v", err)
+	}
+	_, err := e.svc.Create(e.ctx, &e.user, e.input(nil))
+	requireAppError(t, err, http.StatusConflict, "ORDER_TOTAL_NOT_PAYABLE")
+	e.requireNoOrder(t)
+
+	// The draft still answers with its totals so the storefront can explain.
+	draft, err := e.svc.CreateDraft(e.ctx, &e.user, e.input(nil))
+	if err != nil {
+		t.Fatalf("CreateDraft: %v", err)
+	}
+	if draft.Totals.Total != 0 {
+		t.Fatalf("draft total = %d, want 0", draft.Totals.Total)
+	}
 }

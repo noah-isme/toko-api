@@ -35,6 +35,7 @@ import (
 	"github.com/noah-isme/backend-toko/internal/notify"
 	"github.com/noah-isme/backend-toko/internal/platform"
 	"github.com/noah-isme/backend-toko/internal/security"
+	"github.com/noah-isme/backend-toko/internal/shipping"
 	"github.com/noah-isme/backend-toko/internal/tenant"
 )
 
@@ -701,10 +702,10 @@ func TestIntegrationBulkStatusHidesProduct(t *testing.T) {
 
 	// Checkout of the cart with the stale draft line: 409, nothing reserved or ordered.
 	var addrID string
-	require.NoError(t, e.pool.QueryRow(bg, `INSERT INTO addresses(user_id,receiver_name) VALUES($1,'IT') RETURNING id::text`, e.user).Scan(&addrID))
+	require.NoError(t, e.pool.QueryRow(bg, `INSERT INTO addresses(user_id,receiver_name,city) VALUES($1,'IT','Jakarta') RETURNING id::text`, e.user).Scan(&addrID))
 	ordersBefore := e.scalar(`SELECT COUNT(*) FROM orders WHERE tenant_id=$1`, e.tenA)
-	co := &checkout.Service{Q: e.q, Pool: e.pool, CartSvc: cartSvc}
-	_, err = co.Create(ctx, &userID, checkout.Input{CartID: cartID, ShippingAddressID: addrID, ShippingService: "jne", PaymentMethod: "bank_transfer"})
+	co := &checkout.Service{Q: e.q, Pool: e.pool, CartSvc: cartSvc, Shipping: shipping.NewTestQuoter()}
+	_, err = co.Create(ctx, &userID, checkout.Input{CartID: cartID, ShippingAddressID: addrID, ShippingService: "jne-reg", PaymentMethod: "bank_transfer"})
 	var appErr *common.AppError
 	require.True(t, errors.As(err, &appErr), "got %v", err)
 	require.Equal(t, "PRODUCT_UNAVAILABLE", appErr.Code)

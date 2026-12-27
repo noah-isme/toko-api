@@ -23,6 +23,7 @@ import (
 	"github.com/noah-isme/backend-toko/internal/events"
 	"github.com/noah-isme/backend-toko/internal/payment"
 	"github.com/noah-isme/backend-toko/internal/pricing"
+	"github.com/noah-isme/backend-toko/internal/shipping"
 	"github.com/noah-isme/backend-toko/internal/tenant"
 )
 
@@ -38,11 +39,15 @@ var allowedPaymentMethods = map[string]struct{}{
 }
 
 // Input is the request shape for POST /api/v1/checkout, matching the contract.
+// The shipping price is always quoted on the server from ShippingService
+// ("<courier>-<service>") and the stored address. ShippingCost is optional and
+// only asserts the price the shopper was shown: Create refuses a request whose
+// ShippingCost differs from the server quote, and never charges it.
 type Input struct {
 	CartID            string  `json:"cartId"`
 	ShippingAddressID string  `json:"shippingAddressId"`
 	ShippingService   string  `json:"shippingService"`
-	ShippingCost      int64   `json:"shippingCost"`
+	ShippingCost      *int64  `json:"shippingCost"`
 	PaymentMethod     string  `json:"paymentMethod"`
 	Notes             *string `json:"notes"`
 }
@@ -87,8 +92,8 @@ type DraftShippingOption struct {
 	ID      string `json:"id"`
 	Courier string `json:"courier"`
 	Service string `json:"service"`
-	// ETD is only known from a shipping quote, not from the checkout input, so
-	// it is omitted rather than echoed back as an empty string.
+	// ETD and Cost come from the server quote; ETD is omitted when the
+	// provider did not return one.
 	ETD  string `json:"etd,omitempty"`
 	Cost int64  `json:"cost"`
 }
@@ -106,6 +111,7 @@ type Service struct {
 	Pool                    *pgxpool.Pool
 	CartSvc                 *cart.Service
 	PaymentSvc              *payment.Service
+	Shipping                *shipping.Quoter // server-side shipping quotes; nil makes checkout and draft answer 503
 	TaxBps                  int
 	Currency                string
 	Events                  *events.Bus
@@ -156,9 +162,6 @@ func (s *Service) Create(ctx context.Context, userID *string, in Input) (Output,
 	if in.ShippingService == "" {
 		return Output{}, errors.New("shippingService is required")
 	}
-	if in.ShippingCost < 0 {
-		in.ShippingCost = 0
-	}
 	if _, ok := allowedPaymentMethods[in.PaymentMethod]; !ok {
 		return Output{}, fmt.Errorf("unsupported paymentMethod: %q", in.PaymentMethod)
 	}
@@ -198,9 +201,15 @@ func (s *Service) Create(ctx context.Context, userID *string, in Input) (Output,
 		"addressLine1": textVal(addrRow.AddressLine1),
 		"addressLine2": textVal(addrRow.AddressLine2),
 	})
+	rate, err := s.quoteShipping(ctx, tenantID, textVal(addrRow.City), in, true)
+	if err != nil {
+		return Output{}, err
+	}
 	shippingOption := toJSON(map[string]any{
-		"service": in.ShippingService,
-		"cost":    in.ShippingCost,
+		"courier": rate.Courier,
+		"service": rate.Service,
+		"etd":     rate.ETD,
+		"cost":    rate.Price,
 	})
 
 	var (
@@ -212,7 +221,7 @@ func (s *Service) Create(ctx context.Context, userID *string, in Input) (Output,
 	// so a concurrent expiry or settlement never fails the customer's checkout.
 	err = txretry.Run(ctx, txretry.DefaultAttempts, func(ctx context.Context) error {
 		var txErr error
-		order, orderNumber, summary, txErr = s.createOrderTx(ctx, tID, cID, uID, in, shippingAddress, shippingOption)
+		order, orderNumber, summary, txErr = s.createOrderTx(ctx, tID, cID, uID, in, rate.Price, shippingAddress, shippingOption)
 		return txErr
 	})
 	if err != nil {
@@ -259,7 +268,7 @@ func (s *Service) Create(ctx context.Context, userID *string, in Input) (Output,
 // reservations in one transaction. Locks follow the global order documented in
 // internal/reservation: every product_variants row in ascending variant_id
 // first, then every flash_sale_items row in ascending id.
-func (s *Service) createOrderTx(ctx context.Context, tID, cID, uID pgtype.UUID, in Input, shippingAddress, shippingOption []byte) (dbgen.Order, string, pricing.Summary, error) {
+func (s *Service) createOrderTx(ctx context.Context, tID, cID, uID pgtype.UUID, in Input, shippingCost int64, shippingAddress, shippingOption []byte) (dbgen.Order, string, pricing.Summary, error) {
 	var (
 		zeroOrder   dbgen.Order
 		zeroSummary pricing.Summary
@@ -320,7 +329,12 @@ func (s *Service) createOrderTx(ctx context.Context, tID, cID, uID pgtype.UUID, 
 			discount = 0
 		}
 	}
-	summary := pricing.Compute(pricingItems, pricing.Money(discount), s.TaxBps, pricing.Money(in.ShippingCost))
+	summary := pricing.Compute(pricingItems, pricing.Money(discount), s.TaxBps, pricing.Money(shippingCost))
+	// No payment provider accepts an intent for 0, so such an order could
+	// never be paid: refuse it before any row is written.
+	if summary.Total <= 0 {
+		return zeroOrder, "", zeroSummary, errOrderTotalNotPayable(summary.Total)
+	}
 
 	orderNumber, err := nextOrderNumber(ctx, qtx, time.Now().UTC())
 	if err != nil {
@@ -455,9 +469,6 @@ func (s *Service) CreateDraft(ctx context.Context, userID *string, in Input) (Dr
 	if in.ShippingService == "" {
 		return DraftOutput{}, errors.New("shippingService is required")
 	}
-	if in.ShippingCost < 0 {
-		in.ShippingCost = 0
-	}
 	// paymentMethod is optional at draft time — the shopper may still be choosing.
 	if in.PaymentMethod != "" {
 		if _, ok := allowedPaymentMethods[in.PaymentMethod]; !ok {
@@ -490,6 +501,12 @@ func (s *Service) CreateDraft(ctx context.Context, userID *string, in Input) (Dr
 	if err != nil {
 		return DraftOutput{}, fmt.Errorf("shipping address not found: %w", err)
 	}
+	// The draft never refuses a differing shippingCost: it is how the
+	// storefront learns the current price.
+	rate, err := s.quoteShipping(ctx, tenantID, textVal(addrRow.City), in, false)
+	if err != nil {
+		return DraftOutput{}, err
+	}
 
 	cartRow, err := s.Q.GetCartByID(ctx, dbgen.GetCartByIDParams{ID: cID, TenantID: tID})
 	if err != nil {
@@ -517,9 +534,9 @@ func (s *Service) CreateDraft(ctx context.Context, userID *string, in Input) (Dr
 			discount = 0
 		}
 	}
-	summary := pricing.Compute(pricingItems, pricing.Money(discount), s.TaxBps, pricing.Money(in.ShippingCost))
-
-	courier, service := splitShippingService(in.ShippingService)
+	// A total of 0 or less is still returned (Create refuses it with
+	// ORDER_TOTAL_NOT_PAYABLE), so the storefront can explain why.
+	summary := pricing.Compute(pricingItems, pricing.Money(discount), s.TaxBps, pricing.Money(rate.Price))
 
 	return DraftOutput{
 		CartID: in.CartID,
@@ -535,9 +552,10 @@ func (s *Service) CreateDraft(ctx context.Context, userID *string, in Input) (Dr
 		},
 		ShippingOption: DraftShippingOption{
 			ID:      in.ShippingService,
-			Courier: courier,
-			Service: service,
-			Cost:    in.ShippingCost,
+			Courier: rate.Courier,
+			Service: rate.Service,
+			ETD:     rate.ETD,
+			Cost:    rate.Price,
 		},
 		PaymentMethod: in.PaymentMethod,
 		Notes:         derefString(in.Notes),
@@ -551,14 +569,69 @@ func (s *Service) CreateDraft(ctx context.Context, userID *string, in Input) (Dr
 	}, nil
 }
 
-// splitShippingService breaks a "<courier>-<service>" identifier (the shape the
-// storefront builds from shipping quotes) into its parts. Unhyphenated values
-// are treated as the service alone.
-func splitShippingService(id string) (courier, service string) {
-	if idx := strings.Index(id, "-"); idx > 0 {
-		return id[:idx], id[idx+1:]
+// quoteShipping prices in.ShippingService for the address city through the
+// server Quoter and maps its failures to API errors: an unknown courier or
+// service, or an id without a courier prefix, is 400 SHIPPING_SERVICE_INVALID;
+// any provider failure is 502 SHIPPING_UNAVAILABLE (retryable), never a
+// fallback to the client's value. With checkExpected, a supplied
+// in.ShippingCost that differs from the quote is 409 SHIPPING_COST_CHANGED.
+func (s *Service) quoteShipping(ctx context.Context, tenantID, city string, in Input, checkExpected bool) (shipping.Rate, error) {
+	if s.Shipping == nil {
+		return shipping.Rate{}, &common.AppError{
+			HTTPStatus: http.StatusServiceUnavailable,
+			Code:       "UNAVAILABLE",
+			Message:    "shipping provider not configured",
+		}
 	}
-	return "", id
+	rate, err := s.Shipping.Resolve(ctx, tenantID, city, in.ShippingService)
+	if err != nil {
+		var invalid *shipping.InvalidServiceError
+		switch {
+		case errors.As(err, &invalid):
+			return shipping.Rate{}, &common.AppError{
+				HTTPStatus: http.StatusBadRequest,
+				Code:       "SHIPPING_SERVICE_INVALID",
+				Message:    invalid.Error(),
+				Details:    map[string]any{"shippingService": in.ShippingService},
+			}
+		case errors.Is(err, shipping.ErrMissingDestination):
+			return shipping.Rate{}, &common.AppError{
+				HTTPStatus: http.StatusBadRequest,
+				Code:       "BAD_REQUEST",
+				Message:    "shipping address has no city",
+			}
+		default:
+			if s.Logger != nil {
+				s.Logger.Warn().Err(err).Str("shippingService", in.ShippingService).Msg("checkout: shipping quote failed")
+			}
+			return shipping.Rate{}, &common.AppError{
+				HTTPStatus: http.StatusBadGateway,
+				Code:       "SHIPPING_UNAVAILABLE",
+				Message:    "shipping rates are unavailable, please retry",
+				Details:    map[string]any{"retryable": true},
+			}
+		}
+	}
+	if checkExpected && in.ShippingCost != nil && *in.ShippingCost != rate.Price {
+		return shipping.Rate{}, &common.AppError{
+			HTTPStatus: http.StatusConflict,
+			Code:       "SHIPPING_COST_CHANGED",
+			Message:    "shipping cost has changed",
+			Details:    map[string]any{"expected": *in.ShippingCost, "actual": rate.Price},
+		}
+	}
+	return rate, nil
+}
+
+// errOrderTotalNotPayable is returned by Create when the computed total is 0
+// or less (decision 18 of the money-path plan).
+func errOrderTotalNotPayable(total pricing.Money) error {
+	return &common.AppError{
+		HTTPStatus: http.StatusConflict,
+		Code:       "ORDER_TOTAL_NOT_PAYABLE",
+		Message:    "order total must be greater than zero",
+		Details:    map[string]any{"total": int64(total)},
+	}
 }
 
 func derefString(v *string) string {

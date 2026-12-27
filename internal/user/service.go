@@ -1,7 +1,9 @@
 package user
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -50,6 +52,44 @@ type AddressInput struct {
 	AddressLine1 string
 	AddressLine2 string
 	IsDefault    bool
+}
+
+// Optional is a JSON value that records whether it was present in the payload.
+// Set is false when the key was absent, which for PATCH means "keep the stored
+// value". Null is true when the key was present with an explicit JSON null.
+type Optional[T any] struct {
+	Set   bool
+	Null  bool
+	Value T
+}
+
+// UnmarshalJSON marks the value as present. encoding/json never calls it for an
+// absent key, so Set stays false in that case.
+func (o *Optional[T]) UnmarshalJSON(data []byte) error {
+	o.Set = true
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		o.Null = true
+		var zero T
+		o.Value = zero
+		return nil
+	}
+	o.Null = false
+	return json.Unmarshal(data, &o.Value)
+}
+
+// AddressPatch is the PATCH payload: every field is optional and only the
+// fields present in the request body are changed.
+type AddressPatch struct {
+	Label        Optional[string] `json:"label"`
+	ReceiverName Optional[string] `json:"receiverName"`
+	Phone        Optional[string] `json:"phone"`
+	Country      Optional[string] `json:"country"`
+	Province     Optional[string] `json:"province"`
+	City         Optional[string] `json:"city"`
+	PostalCode   Optional[string] `json:"postalCode"`
+	AddressLine1 Optional[string] `json:"addressLine1"`
+	AddressLine2 Optional[string] `json:"addressLine2"`
+	IsDefault    Optional[bool]   `json:"isDefault"`
 }
 
 // Service orchestrates address book operations.
@@ -146,8 +186,9 @@ func (s *Service) Create(ctx context.Context, userID string, input AddressInput)
 	return convertAddress(created), nil
 }
 
-// Update modifies an existing address.
-func (s *Service) Update(ctx context.Context, userID, addressID string, input AddressInput) (Address, error) {
+// Update applies a partial update to an existing address. Fields absent from
+// the patch keep their stored values; see applyPatch for the rules.
+func (s *Service) Update(ctx context.Context, userID, addressID string, patch AddressPatch) (Address, error) {
 	uid, err := toUUID(userID)
 	if err != nil {
 		return Address{}, common.NewAppError("UNAUTHORIZED", "unauthorized", httpStatusUnauthorized, nil)
@@ -165,33 +206,26 @@ func (s *Service) Update(ctx context.Context, userID, addressID string, input Ad
 	}()
 
 	qtx := s.queries.WithTx(tx)
-	if _, err := qtx.GetAddressByID(ctx, db.GetAddressByIDParams{ID: aid, UserID: uid}); err != nil {
+	existing, err := qtx.GetAddressByID(ctx, db.GetAddressByIDParams{ID: aid, UserID: uid})
+	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return Address{}, common.NewAppError("NOT_FOUND", "address not found", httpStatusNotFound, nil)
 		}
 		return Address{}, err
 	}
 
-	if input.IsDefault {
+	params, err := applyPatch(existing, patch)
+	if err != nil {
+		return Address{}, err
+	}
+
+	if params.IsDefault {
 		if err := qtx.UnsetDefaultAddresses(ctx, db.UnsetDefaultAddressesParams{UserID: uid, ExcludeID: aid}); err != nil {
 			return Address{}, err
 		}
 	}
 
-	updated, err := qtx.UpdateAddress(ctx, db.UpdateAddressParams{
-		ID:           aid,
-		UserID:       uid,
-		Label:        toText(input.Label),
-		ReceiverName: toText(input.ReceiverName),
-		Phone:        toText(input.Phone),
-		Country:      toText(input.Country),
-		Province:     toText(input.Province),
-		City:         toText(input.City),
-		PostalCode:   toText(input.PostalCode),
-		AddressLine1: toText(input.AddressLine1),
-		AddressLine2: toText(input.AddressLine2),
-		IsDefault:    input.IsDefault,
-	})
+	updated, err := qtx.UpdateAddress(ctx, params)
 	if err != nil {
 		return Address{}, err
 	}
@@ -199,6 +233,65 @@ func (s *Service) Update(ctx context.Context, userID, addressID string, input Ad
 		return Address{}, err
 	}
 	return convertAddress(updated), nil
+}
+
+// applyPatch merges patch onto the stored row and returns the full set of
+// column values to write.
+//
+//   - A field absent from the patch keeps its stored value (including isDefault).
+//   - receiverName, phone, city, addressLine1 and postalCode are required: an
+//     explicit empty, whitespace-only or null value is rejected with 400.
+//   - label, country, province and addressLine2 are optional: an explicit empty
+//     string or null clears them.
+//   - isDefault must be a boolean when present; null is rejected with 400.
+func applyPatch(existing db.Address, patch AddressPatch) (db.UpdateAddressParams, error) {
+	params := db.UpdateAddressParams{
+		ID:           existing.ID,
+		UserID:       existing.UserID,
+		Label:        existing.Label,
+		ReceiverName: existing.ReceiverName,
+		Phone:        existing.Phone,
+		Country:      existing.Country,
+		Province:     existing.Province,
+		City:         existing.City,
+		PostalCode:   existing.PostalCode,
+		AddressLine1: existing.AddressLine1,
+		AddressLine2: existing.AddressLine2,
+		IsDefault:    existing.IsDefault,
+	}
+	fields := []struct {
+		name     string
+		in       Optional[string]
+		dst      *pgtype.Text
+		required bool
+	}{
+		{"receiverName", patch.ReceiverName, &params.ReceiverName, true},
+		{"phone", patch.Phone, &params.Phone, true},
+		{"city", patch.City, &params.City, true},
+		{"postalCode", patch.PostalCode, &params.PostalCode, true},
+		{"addressLine1", patch.AddressLine1, &params.AddressLine1, true},
+		{"label", patch.Label, &params.Label, false},
+		{"country", patch.Country, &params.Country, false},
+		{"province", patch.Province, &params.Province, false},
+		{"addressLine2", patch.AddressLine2, &params.AddressLine2, false},
+	}
+	for _, f := range fields {
+		if !f.in.Set {
+			continue
+		}
+		text := toText(f.in.Value) // zero value for null, NULL for empty
+		if f.required && (f.in.Null || !text.Valid) {
+			return db.UpdateAddressParams{}, common.NewAppError("VALIDATION_ERROR", f.name+" is required", httpStatusBadRequest, nil)
+		}
+		*f.dst = text
+	}
+	if patch.IsDefault.Set {
+		if patch.IsDefault.Null {
+			return db.UpdateAddressParams{}, common.NewAppError("VALIDATION_ERROR", "isDefault must be a boolean", httpStatusBadRequest, nil)
+		}
+		params.IsDefault = patch.IsDefault.Value
+	}
+	return params, nil
 }
 
 // Delete removes an address.

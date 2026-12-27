@@ -63,6 +63,15 @@ make dev-e2e
 This target overrides `SHIPPING_PROVIDER` for the API process only. Mock
 shipping providers are rejected when `APP_ENV=production`.
 
+Shipping is priced on the server. The cart quote endpoint, `POST /checkout/draft`
+and `POST /checkout` share one quoter, configured by:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SHIPPING_DEFAULT_WEIGHT_GRAM` | `1000` | Parcel weight of every quote. The client's `weightGram` is ignored. |
+| `SHIPPING_COURIERS` | `jne` | Comma-separated courier allow-list. |
+| `SHIPPING_QUOTE_CACHE_TTL` | `15m` | How long a quote is cached in Redis (Go duration; `0` disables). |
+
 ### Database Migrations
 Migrations are embedded into a dedicated binary (`cmd/migrate`, see `embed.go`),
 so no external CLI is required and a built image always carries exactly the

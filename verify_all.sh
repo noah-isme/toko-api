@@ -115,9 +115,11 @@ LIST_ADDR_RES=$(curl -s -w "\n%{http_code}" -X GET $BASE_URL/users/me/addresses 
 LIST_ADDR_CODE=$(echo "$LIST_ADDR_RES" | tail -n1)
 check "List Addresses" 200 $LIST_ADDR_CODE
 
+# PATCH replaces omitted fields with empty values, so the city is re-sent:
+# checkout now quotes shipping for the address city and refuses an empty one.
 echo -n "  Update Address... "
 UPDATE_ADDR_RES=$(curl -s -w "\n%{http_code}" -X PATCH "$BASE_URL/users/me/addresses/$ADDR_ID" \
-  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"label":"Office"}')
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"label":"Office","city":"Jakarta"}')
 UPDATE_ADDR_CODE=$(echo "$UPDATE_ADDR_RES" | tail -n1)
 check "Update Address" 200 $UPDATE_ADDR_CODE
 
@@ -180,7 +182,7 @@ fi
 
 echo -n "  Shipping Quote... "
 SHIP_RES=$(curl -s -w "\n%{http_code}" -X POST "$BASE_URL/carts/$CART_ID/quote/shipping" "${CSRF[@]}" \
-  -H "Content-Type: application/json" -d '{"destination":"Jakarta Selatan", "courier":"jne", "weightGram": 1000}')
+  -H "Content-Type: application/json" -d '{"destination":"Jakarta Selatan", "courier":"jne"}')
 SHIP_CODE=$(echo "$SHIP_RES" | tail -n1)
 check "Shipping Quote" 200 $SHIP_CODE
 
@@ -199,6 +201,17 @@ echo ">>> 5. CHECKOUT & ORDERS"
 if [ -n "$VOUCHER_CODE" ]; then
   curl -s -X POST "$BASE_URL/carts/$CART_ID/apply-voucher" "${CSRF[@]}" -H "Content-Type: application/json" -d "{\"code\":\"$VOUCHER_CODE\"}" > /dev/null
 fi
+
+# Negative: a tampered shippingCost is refused (409 SHIPPING_COST_CHANGED) and
+# creates no order. The mock rate for jne-reg is 15000.
+echo -n "  Checkout with tampered shippingCost... "
+TAMPER_PAYLOAD="{\"cartId\": \"$CART_ID\", \"shippingAddressId\": \"$ADDR_ID\", \"shippingService\": \"jne-reg\", \"shippingCost\": 1, \"paymentMethod\": \"bank_transfer\"}"
+TAMPER_RES=$(curl -s -w "\n%{http_code}" -X POST $BASE_URL/checkout \
+  -H "Content-Type: application/json" -H "Authorization: Bearer $TOKEN" -d "$TAMPER_PAYLOAD")
+TAMPER_CODE=$(echo "$TAMPER_RES" | tail -n1)
+check "Tampered shippingCost" 409 $TAMPER_CODE
+TAMPER_ERR=$(echo "$TAMPER_RES" | head -n1 | jq -r '.error.code // empty')
+if [ "$TAMPER_ERR" != "SHIPPING_COST_CHANGED" ]; then echo "  FAIL error code: got '$TAMPER_ERR'"; exit 1; fi
 
 echo -n "  Create Order (Checkout)... "
 ORDER_PAYLOAD="{\"cartId\": \"$CART_ID\", \"shippingAddressId\": \"$ADDR_ID\", \"shippingService\": \"jne-reg\", \"shippingCost\": 15000, \"paymentMethod\": \"bank_transfer\", \"notes\": \"Please call before delivery\"}"
